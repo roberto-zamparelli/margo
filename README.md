@@ -36,13 +36,34 @@ Acrobat and other PDF readers.
 - **Facing pages**, **presentation mode** (F5), zoom with percentage, page counter.
 - Unlimited **undo** (Ctrl+Z).
 
-## Installation (Linux)
+## Download (Windows, macOS, Linux)
+
+Ready-to-run versions, which need no Python, are on the
+[Releases page](https://github.com/roberto-zamparelli/margo/releases):
+download the zip for your system, unzip it and start Margo.
+
+- **Windows**: open the `Margo` folder and double-click `Margo.exe`. The first time,
+  Windows SmartScreen may warn that the app is from an unknown publisher: choose
+  *More info › Run anyway*. To open PDFs with Margo, right-click a PDF ›
+  *Open with › Choose another app* and pick `Margo.exe`.
+- **macOS** (Apple Silicon): move `Margo.app` to *Applications*. Because the app is not
+  signed by an Apple developer account, the first time macOS refuses to open it: go
+  to *System Settings › Privacy & Security* and click *Open Anyway* (or run
+  `xattr -cr /Applications/Margo.app` in Terminal).
+- **Linux**: unzip and run `Margo/Margo`; or use the installer below, which also adds a
+  menu entry and the "Open with" association.
+
+These packages are built automatically by GitHub from the code in this repository
+(see `.github/workflows/build.yml`). To build one yourself, run `python3 build.py`
+(on Windows: `py build.py`); the result appears in the `dist` folder.
+
+## Installation from source (Linux)
 
 Margo needs Python 3.10 or later. On Debian, Ubuntu, Kubuntu and similar systems:
 
 ```bash
 sudo apt install python3-venv git
-git clone <this repository's URL> margo
+git clone https://github.com/roberto-zamparelli/margo.git
 cd margo
 bash install.sh
 ```
@@ -83,6 +104,7 @@ This should also work on Windows and macOS, where it has not been tested yet.
 | Ctrl+F, F3, Shift+F3 | Find, next, previous |
 | F9 | Comments panel |
 | Alt+← / Alt+→ | Back / forward |
+| Page Down / Page Up, Space | Next / previous screen, stopping at the top of each page |
 | Ctrl+G | Go to page |
 | Ctrl+wheel, Ctrl++ / Ctrl+-, Ctrl+0 | Zoom, fit width |
 | F | Facing pages |

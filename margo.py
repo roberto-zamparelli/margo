@@ -50,7 +50,7 @@ import sys
 import os
 
 VERSION = "0.10"
-REPO_URL = ""          # e.g. "https://github.com/<user>/margo" once published
+REPO_URL = "https://github.com/roberto-zamparelli/margo"
 import json
 import math
 import re
@@ -1207,6 +1207,33 @@ class Viewer(QScrollArea):
             self.set_zoom((avail - 12) / (2 * maxw))
         else:
             self.set_zoom(avail / maxw)
+
+    def keyPressEvent(self, e):
+        k = e.key()
+        shift = bool(e.modifiers() & Qt.ShiftModifier)
+        if k == Qt.Key_PageDown or (k == Qt.Key_Space and not shift):
+            self.page_step(1)
+        elif k == Qt.Key_PageUp or (k == Qt.Key_Space and shift):
+            self.page_step(-1)
+        else:
+            super().keyPressEvent(e)
+
+    def page_step(self, direction):
+        """Page Down / Page Up that stop at the top edge of each page: move by
+        one window height, but snap to a page top if one comes up on the way."""
+        if not self.pages:
+            return
+        vb = self.verticalScrollBar()
+        y, H = vb.value(), self.viewport().height()
+        tops = sorted({self.page_top(w) for w in self.pages})
+        tops = [max(0, t) for t in tops]
+        if direction > 0:
+            nxt = [t for t in tops if y + 2 < t <= y + H]
+            target = nxt[0] if nxt else y + H - 30
+        else:
+            prv = [t for t in tops if y - H <= t < y - 2]
+            target = prv[-1] if prv else y - H + 30
+        vb.setValue(int(max(0, target)))
 
     def wheelEvent(self, e):
         if e.modifiers() & Qt.ControlModifier:
@@ -2941,20 +2968,74 @@ class MainWindow(QMainWindow):
             e.ignore()
 
 
+class MargoApp(QApplication):
+    """Also receives the files that macOS sends when a PDF is opened from Finder."""
+
+    def __init__(self, argv):
+        super().__init__(argv)
+        self.win = None
+        self.pending = None
+
+    def event(self, e):
+        if e.type() == QEvent.FileOpen:
+            path = e.file()
+            if self.win is not None:
+                self.win.open_path(path)
+            else:
+                self.pending = path
+            return True
+        return super().event(e)
+
+
+def selftest():
+    """Quick check that a packaged Margo has everything it needs (used by the
+    build). Prints 'Margo selftest OK' and exits."""
+    app = QApplication(sys.argv[:1])
+    doc = fitz.open()
+    doc.new_page().insert_text((72, 72), "Margo self-test: Lorem ipsum dolor sit amet.", fontsize=11)
+    doc = fitz.open("pdf", doc.tobytes())
+    page = doc[0]
+    r = fitz.Rect(300, 100, 500, 300)
+    lay = FreeSpace(page, r).fit("A test comment with an arrow.")
+    assert lay is not None and lay.lines
+    write_comment(page, r, "A test comment with an arrow.", lay, anchor=(80, 70))
+    txt = PageText(page)
+    assert txt.search("ipsum"), "text search failed"
+    write_highlight(page, txt.line_rects(*txt.search("ipsum")[0]), HIGHLIGHT_COLORS[0][1])
+    page.get_pixmap()
+    assert not app_icon().isNull()
+    preview_family()
+    win = MainWindow()
+    win.close()
+    del app
+    print("Margo selftest OK", VERSION)
+
+
 def main():
     if len(sys.argv) == 3 and sys.argv[1] == "--write-icon":    # used by install.sh
         with open(sys.argv[2], "w") as f:
             f.write(ICON_SVG)
         return
-    app = QApplication(sys.argv)
+    if len(sys.argv) == 2 and sys.argv[1] == "--selftest":
+        selftest()
+        return
+    app = MargoApp(sys.argv)
     app.setApplicationName("Margo")
     app.setDesktopFileName("margo")
     app.setWindowIcon(app_icon())
-    path = sys.argv[1] if len(sys.argv) > 1 else None
+    args = [a for a in sys.argv[1:] if not a.startswith("-psn_")]   # old macOS launcher arg
+    path = args[0] if args else app.pending
     win = MainWindow(path)
+    app.win = win
     win.show()
+
+    def ask_for_file():
+        if app.pending and not win.viewer.doc:
+            win.open_path(app.pending)
+        elif not win.viewer.doc:
+            win.open_dialog()
     if not path:
-        QTimer.singleShot(0, win.open_dialog)
+        QTimer.singleShot(400, ask_for_file)   # give macOS time to deliver a file
     sys.exit(app.exec())
 
 
