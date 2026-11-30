@@ -1,0 +1,2962 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Roberto Zamparelli
+#
+# Margo is free software: you can redistribute it and/or modify it under the
+# terms of the GNU Affero General Public License as published by the Free
+# Software Foundation, either version 3 of the License, or (at your option)
+# any later version. It is distributed WITHOUT ANY WARRANTY; see the GNU
+# Affero General Public License for more details.
+"""
+Margo - a PDF viewer / annotator for scientific papers
+
+TOOLS (top toolbar row; the second row shows the options of the current tool)
+  V  View      drag to move the page; click a link to follow it. Click an
+               annotation to select it (Del deletes it, a comment can be
+               dragged elsewhere); double-click a comment to edit it.
+  S  Select    drag over the text, then Ctrl+C to copy it. Right-click the
+               selection to copy, highlight, underline or strike it out.
+  C  Comment   drag a rectangle and type: the text fills only the white parts
+               of the rectangle, column by column, and shrinks when needed.
+               Click on a word first to get a comment with a box and an arrow
+               pointing to that word. Enter = new paragraph, Esc = finish.
+               While typing: arrows, Home/End, Shift+movement to select,
+               Ctrl+A/C/X/V. Right-click on empty space: switch to Mark.
+     Mark      H highlight, U underline, X strike out, W wavy underline;
+               1-6 choose the color. Drag over the text, letter by letter.
+               Right-click on empty space: back to Comment.
+  D  Draw      freehand; hold the mouse still for half a second to make the
+               line straight. Right-click: next color.
+
+NAVIGATION
+  Alt+Left / Alt+Right (or mouse side buttons)  back / forward after links,
+  Ctrl+G (go to page) or long scroll-bar jumps.  Ctrl+click follows a link
+  from any tool.  F facing pages.  F5 presentation (Esc leaves).
+  Ctrl+wheel, Ctrl++ / Ctrl+- zoom (the % button has presets), Ctrl+0 fit.
+
+SEARCH AND COMMENTS
+  Ctrl+F find text (Enter / F3 next, Shift+Enter / Shift+F3 previous,
+  options: match case, whole words).  F9 list of all comments, with search:
+  click one to edit its text, double-click to go to it.
+
+FILES
+  Ctrl+S save annotations into the PDF, Ctrl+Shift+S save as, Ctrl+O open,
+  Ctrl+Z undo. The PDF is reloaded automatically when it changes on disk
+  (e.g. after a LaTeX run). Annotations are standard PDF annotations,
+  visible in Okular, Evince, Acrobat, etc.
+"""
+
+import sys
+import os
+
+VERSION = "0.10"
+REPO_URL = ""          # e.g. "https://github.com/<user>/margo" once published
+import json
+import math
+import re
+import getpass
+from collections import OrderedDict
+
+import numpy as np
+
+try:
+    import pymupdf as fitz
+except ImportError:  # older PyMuPDF
+    import fitz
+
+from PySide6.QtCore import Qt, QTimer, QPointF, QRectF, QEvent, QByteArray, QUrl, QPoint
+from PySide6.QtGui import (QImage, QPainter, QColor, QPen, QFont, QKeySequence,
+                           QAction, QActionGroup, QGuiApplication, QPolygonF,
+                           QPalette, QFontDatabase, QDesktopServices, QPixmap,
+                           QIcon, QClipboard, QShortcut)
+from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QScrollArea,
+                               QVBoxLayout, QHBoxLayout, QFileDialog, QMessageBox, QMenu,
+                               QInputDialog, QLabel, QToolButton, QSizePolicy, QDockWidget,
+                               QLineEdit, QListWidget, QListWidgetItem, QPlainTextEdit,
+                               QPushButton, QToolBar)
+
+# ---------------------------------------------------------------- settings
+COMMENT_COLOR = (0.78, 0.0, 0.0)     # RGB 0..1
+COMMENT_MAX_FS = 9.0                 # largest font size for comments (pt)
+COMMENT_MIN_FS = 4.0                 # below this, typing is blocked
+COMMENT_FS_STEP = 0.25
+COMMENT_PAD = 1.5                    # clearance kept around page content (pt)
+BOX_PAD = 1.5                        # box around anchored comments (pt)
+LEADER_WIDTH = 0.5                   # line width of boxes and leader arrows (pt)
+LEADER_SEARCH = 40                   # how far (pt) to look for a white gap
+ARROW_LEN = 3.0                      # length of the arrowhead (pt)
+LEADER_LIGHTEN = 0.55                # box and arrow: comment color mixed with white
+LINE_SPACING = 1.15                  # line height = font size * this
+CONT_MARK = ">"                      # marks a jump to the next column
+MIN_SLOT_EM = 5.0                    # ignore white gaps narrower than 5 x font size
+INK_COLOR = (0.78, 0.0, 0.0)
+INK_WIDTH = 1.0                      # pt
+HIGHLIGHT_LIGHTEN = 0.5               # 0 = full color, 1 = white
+HOLD_MS = 500                        # hold time that straightens a stroke
+MASK_SCALE = 4                       # pixels per pt for white-space detection
+INK_THRESHOLD = 242                  # a pixel is "occupied" if any of R, G, B is below this
+                                     # (so pale colored areas count, not only dark ink)
+POLL_MS = 700                        # how often to check the file for changes
+AUTHOR = getpass.getuser()
+
+HELV = fitz.Font("helv")
+try:                                            # no MuPDF chatter on the terminal
+    fitz.TOOLS.mupdf_display_errors(False)
+    fitz.TOOLS.mupdf_display_warnings(False)
+    fitz.set_messages(path=os.devnull)
+except Exception:
+    pass
+
+
+def text_w(s, fs):
+    return HELV.text_length(s, fontsize=fs)
+
+
+def encodable(ch):
+    """Characters that the standard Helvetica font of the PDF can show."""
+    try:
+        ch.encode("cp1252")
+        return True
+    except UnicodeEncodeError:
+        return False
+
+
+# ======================================================== layout engine
+def _dilate(m, r):
+    """Grow occupied areas of boolean mask m by r pixels (box dilation)."""
+    if r <= 0:
+        return m
+    k = 2 * r + 1
+    c = np.cumsum(np.pad(m.astype(np.int32), ((0, 0), (r + 1, r))), axis=1)
+    h = (c[:, k:] - c[:, :-k]) > 0
+    c = np.cumsum(np.pad(h.astype(np.int32), ((r + 1, r), (0, 0))), axis=0)
+    return (c[k:, :] - c[:-k, :]) > 0
+
+
+def _runs(free):
+    """(start, end) index pairs of the True runs in a boolean vector."""
+    d = np.diff(np.concatenate(([0], free.astype(np.int8), [0])))
+    return zip(np.flatnonzero(d == 1), np.flatnonzero(d == -1))
+
+
+class Layout:
+    def __init__(self, fs, lines, marks, slots, pieces, nl_starts):
+        self.fs = fs              # font size
+        self.lines = lines        # [(x, baseline_y, text)]
+        self.marks = marks        # [(x, baseline_y, ">")]
+        self.slots = slots        # [(y, x0, x1)] white strips (for preview)
+        self.pieces = pieces      # [(start, end, x, baseline_y, strip_right_edge)]
+        self.nl_starts = nl_starts  # {char index after a newline: (x, baseline_y, right)}
+
+    def carets(self, text):
+        """Screen position (x, baseline) of every cursor position 0..len(text)."""
+        fs = self.fs
+        sp = text_w(" ", fs)
+        pos = [None] * (len(text) + 1)
+        lim = [None] * (len(text) + 1)
+        for c, (x, b, xr) in self.nl_starts.items():
+            pos[c], lim[c] = (x, b), xr
+        for s, e, x, b, xr in self.pieces:
+            for c in range(s, e + 1):
+                pos[c], lim[c] = (x + text_w(text[s:c], fs), b), xr
+        for c in range(len(pos)):
+            if pos[c] is None:
+                if c == 0:
+                    if self.slots:
+                        y, x0, x1 = self.slots[0]
+                        pos[0] = (x0, y + fs * LINE_SPACING * 0.5 + fs * 0.35)
+                        lim[0] = x1
+                    else:
+                        pos[0], lim[0] = (0.0, 0.0), 0.0
+                else:
+                    px, pb = pos[c - 1]
+                    lim[c] = lim[c - 1]
+                    nx = px + (sp if text[c - 1] == " " else 0.0)
+                    pos[c] = (min(nx, lim[c]), pb)
+        return pos
+
+
+def occupancy(page, scale, clip=None, threshold=None):
+    """Boolean mask of the non-white pixels of a page (any color counts)."""
+    t = INK_THRESHOLD if threshold is None else threshold
+    pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), clip=clip,
+                          colorspace=fitz.csRGB, alpha=False, annots=True)
+    a = np.frombuffer(pix.samples, dtype=np.uint8)
+    a = a.reshape(pix.height, pix.stride)[:, :pix.width * 3].reshape(pix.height, pix.width, 3)
+    return a.min(axis=2) < t, pix.x, pix.y
+
+
+class FreeSpace:
+    """The white space inside a rectangle of a page, and text flow into it."""
+
+    def __init__(self, page, rect):
+        self.rect = fitz.Rect(rect)
+        s = MASK_SCALE
+        occ, px, py = occupancy(page, s, clip=self.rect)
+        occ = _dilate(occ, int(np.ceil(COMMENT_PAD * s)))
+        self.h, self.w = occ.shape
+        self.ox, self.oy = px / s, py / s            # page coords of pixel (0,0)
+        self.cum = np.zeros((self.h + 1, self.w), dtype=np.int32)
+        np.cumsum(occ, axis=0, out=self.cum[1:])
+        self._regions = {}
+
+    def _intervals(self, y, lh, min_w):
+        s, r = MASK_SCALE, self.rect
+        ry0 = max(0, int(np.floor((y - self.oy) * s)))
+        ry1 = min(self.h, int(np.ceil((y + lh - self.oy) * s)))
+        free = (self.cum[ry1] - self.cum[ry0]) == 0
+        ivs = []
+        for a, b in _runs(free):
+            x0 = max(r.x0, self.ox + a / s)
+            x1 = min(r.x1, self.ox + b / s)
+            if x1 - x0 >= min_w:
+                ivs.append((x0, x1))
+        return ivs
+
+    # -- horizontal white strips, one text line high
+    def _bands(self, fs):
+        r = self.rect
+        lh = fs * LINE_SPACING
+        min_w = MIN_SLOT_EM * fs
+        out = []
+        y = r.y0
+        while y + lh <= r.y1 + 1e-6:
+            # look up to half a line further down for a wider strip, so that
+            # descenders of the line above do not cut notches into the band
+            best = None
+            yy = y
+            while (yy <= (best[0] if best and best[2] else y) + 0.5 * lh + 1e-6
+                   and yy + lh <= r.y1 + 1e-6):
+                ivs = self._intervals(yy, lh, min_w)
+                tot = sum(b - a for a, b in ivs)
+                if best is None or tot > best[1] + 0.5:
+                    best = (yy, tot, ivs)
+                yy += 0.5
+            if best and best[2]:
+                out.append((best[0], best[2]))
+                y = best[0] + lh
+            else:
+                y = yy
+        return out
+
+    # -- strips chained into columns ("regions"), in reading order
+    def regions(self, fs):
+        key = round(fs * 100)
+        if key in self._regions:
+            return self._regions[key]
+
+        def ov(a0, a1, b0, b1):
+            return min(a1, b1) - max(a0, b0)
+
+        def linked(p, x0, x1):
+            return ov(p[1], p[2], x0, x1) >= 0.5 * min(p[2] - p[1], x1 - x0)
+
+        regions, prev = [], []
+        for y, ivs in self._bands(fs):
+            cur = []
+            for x0, x1 in ivs:
+                idx = None
+                cands = [p for p in prev if linked(p, x0, x1)]
+                if len(cands) == 1:
+                    p = cands[0]
+                    if sum(1 for u0, u1 in ivs if linked(p, u0, u1)) == 1:
+                        idx = p[0]          # one-to-one continuation
+                if idx is None:
+                    regions.append([])
+                    idx = len(regions) - 1
+                regions[idx].append((y, x0, x1))
+                cur.append((idx, x0, x1))
+            prev = cur
+        regions.sort(key=lambda reg: (reg[0][0], reg[0][1]))
+        self._regions[key] = regions
+        return regions
+
+    # -- put text into the regions at a given font size
+    def flow(self, text, fs):
+        regions = self.regions(fs)
+        slots = [(ri, y, x0, x1) for ri, reg in enumerate(regions)
+                 for (y, x0, x1) in reg]
+        # tokens: [start, end] of a word in text, or ("nl", index of the newline)
+        tokens = []
+        for m in re.finditer(r"\n|[^\s]+", text):
+            if m.group() == "\n":
+                tokens.append(("nl", m.start()))
+            else:
+                tokens.append([m.start(), m.end()])
+        lh = fs * LINE_SPACING
+        sp = text_w(" ", fs)
+        mark_w = text_w(" " + CONT_MARK, fs)
+
+        def baseline(y):
+            return y + lh * 0.5 + fs * 0.35
+
+        widest = max((x1 - x0 for _, _, x0, x1 in slots), default=0.0)
+        lines, marks, pieces, nl_starts = [], [], [], {}
+        i = k = 0
+        while i < len(tokens) and k < len(slots):
+            ri, y, x0, x1 = slots[k]
+            jump = (k + 1 < len(slots) and slots[k + 1][0] != ri
+                    and slots[k + 1][1] <= y + 0.5)   # next column is beside, not below
+            avail = x1 - x0 - (mark_w if jump else 0.0)
+            words, w = [], 0.0
+            while i < len(tokens):
+                t = tokens[i]
+                if t[0] == "nl":
+                    i += 1
+                    if k + 1 < len(slots):
+                        _, ny, nx0, nx1 = slots[k + 1]
+                        nl_starts[t[1] + 1] = (nx0, baseline(ny), nx1)
+                    break
+                a, e = t
+                word = text[a:e]
+                tw_ = text_w(word, fs)
+                extra = sp if words else 0.0
+                if w + extra + tw_ <= avail:
+                    pieces.append((a, e, x0 + w + extra, baseline(y), x1))
+                    words.append(word)
+                    w += extra + tw_
+                    i += 1
+                elif not words and tw_ > widest - mark_w:   # longer than any strip: split
+                    n = 0
+                    while n < len(word) and text_w(word[:n + 1], fs) <= avail:
+                        n += 1
+                    if n:
+                        pieces.append((a, a + n, x0, baseline(y), x1))
+                        words.append(word[:n])
+                        tokens[i] = [a + n, e]
+                    break
+                else:
+                    break
+            if words:
+                lines.append((x0, baseline(y), " ".join(words)))
+            if jump and i < len(tokens):
+                marks.append((x1 - text_w(CONT_MARK, fs), baseline(y), CONT_MARK))
+            k += 1
+        fits = i >= len(tokens)
+        return Layout(fs, lines, marks, [(y, x0, x1) for _, y, x0, x1 in slots],
+                      pieces, nl_starts), fits
+
+    # -- largest font size at which the text fits (None: does not fit)
+    def fit(self, text):
+        sizes = np.arange(COMMENT_MIN_FS, COMMENT_MAX_FS + 1e-9, COMMENT_FS_STEP)
+
+        def attempt(j):
+            lay, ok = self.flow(text, float(sizes[j]))
+            return lay if ok else None
+
+        best = attempt(len(sizes) - 1)
+        if best is not None:
+            return best
+        lo_lay = attempt(0)
+        if lo_lay is None:
+            return None
+        lo, hi = 0, len(sizes) - 1
+        while hi - lo > 1:
+            mid = (lo + hi) // 2
+            lay = attempt(mid)
+            if lay is not None:
+                lo, lo_lay = mid, lay
+            else:
+                hi = mid
+        return lo_lay
+
+
+
+
+# ======================================================== writing annotations
+def _pdf_string(s):
+    out = []
+    for c in s.encode("cp1252", errors="replace"):
+        if c in (0x28, 0x29, 0x5C):
+            out.append("\\" + chr(c))
+        elif 32 <= c < 127:
+            out.append(chr(c))
+        else:
+            out.append("\\%03o" % c)
+    return "(" + "".join(out) + ")"
+
+
+def text_box(lay, rect):
+    """Box around the placed text of a comment (inside its rectangle)."""
+    boxes = [fitz.Rect(x, b - lay.fs * 0.8, x + text_w(t, lay.fs), b + lay.fs * 0.25)
+             for x, b, t in list(lay.lines) + list(lay.marks)]
+    if not boxes:
+        return None
+    r = boxes[0]
+    for q in boxes[1:]:
+        r |= q
+    r = fitz.Rect(r.x0 - BOX_PAD, r.y0 - BOX_PAD, r.x1 + BOX_PAD, r.y1 + BOX_PAD)
+    return r & fitz.Rect(rect)
+
+
+def write_comment(page, rect, text, lay, color=COMMENT_COLOR, anchor=None, leader=None):
+    """A FreeText annotation whose appearance is our own shaped layout.
+    With an anchor point, the text gets a box and a leader line with an
+    arrow pointing at the anchor (routed if 'leader' is not given)."""
+    doc = page.parent
+    rect = fitz.Rect(rect)
+    color = tuple(color)
+    box = text_box(lay, rect) if anchor else None
+    if box is not None and leader is None:
+        leader = route_leader(InkMap(page), anchor[0], anchor[1], box)
+    annot = page.add_freetext_annot(rect, text, fontsize=lay.fs,
+                                    fontname="helv", text_color=color)
+    annot.set_info(title=AUTHOR, content=text)
+    annot.update()          # let MuPDF finish its own work first ...
+    xref = annot.xref       # ... then replace the appearance with ours
+
+    res = ("<< /Font << /MargoF << /Type /Font /Subtype /Type1 "
+           "/BaseFont /Helvetica /Encoding /WinAnsiEncoding >> >> >>")
+    ap = doc.get_new_xref()
+    doc.update_object(ap, "<< /Type /XObject /Subtype /Form /BBox [0 0 %.3f %.3f] "
+                      "/Resources %s >>" % (rect.width, rect.height, res))
+    ops = ["q"]
+    if box is not None:
+        ops.append("%.3f %.3f %.3f RG %.2f w" % (lighter(color, LEADER_LIGHTEN) + (LEADER_WIDTH,)))
+        ops.append("%.2f %.2f %.2f %.2f re S" % (box.x0 - rect.x0, rect.y1 - box.y1,
+                                                 box.width, box.height))
+    ops += ["%.3f %.3f %.3f rg" % color, "BT", "/MargoF %.2f Tf" % lay.fs]
+    for x, b, t in list(lay.lines) + list(lay.marks):
+        ops.append("1 0 0 1 %.2f %.2f Tm %s Tj" % (x - rect.x0, rect.y1 - b, _pdf_string(t)))
+    ops += ["ET", "Q"]
+    doc.update_stream(ap, "\n".join(ops).encode("latin-1"))
+    doc.xref_set_key(xref, "AP", "<< /N %d 0 R >>" % ap)
+    doc.xref_set_key(xref, "BS", "<< /W 0 >>")
+    doc.xref_set_key(xref, "CL", "null")
+    cid = "margo-%d-%d" % (page.number, xref)
+    data = {"v": 3, "id": cid, "rect": [float(v) for v in rect], "text": text,
+            "fs": float(lay.fs), "color": list(color),
+            "lines": [[float(x), float(b), t] for x, b, t in lay.lines],
+            "marks": [[float(x), float(b), t] for x, b, t in lay.marks]}
+    if box is not None and leader and len(leader) >= 2:
+        data["anchor"] = [float(anchor[0]), float(anchor[1])]
+        data["leader"] = [[float(x), float(y)] for x, y in leader]
+        la = page.add_polyline_annot([fitz.Point(x, y) for x, y in leader])
+        la.set_colors(stroke=lighter(color, LEADER_LIGHTEN))
+        la.set_border(width=LEADER_WIDTH)
+        la.set_line_ends(fitz.PDF_ANNOT_LE_OPEN_ARROW, fitz.PDF_ANNOT_LE_NONE)
+        la.set_info(title=AUTHOR)
+        la.update()
+        _leader_appearance(doc, la, leader, lighter(color, LEADER_LIGHTEN))
+        doc.xref_set_key(la.xref, "MargoData",
+                         fitz.get_pdf_str(json.dumps({"kind": "leader", "id": cid})))
+    elif anchor:
+        data["anchor"] = [float(anchor[0]), float(anchor[1])]
+    doc.xref_set_key(xref, "MargoData", fitz.get_pdf_str(json.dumps(data)))
+    return xref
+
+
+def _leader_appearance(doc, annot, pts, color):
+    """Thin line with a small open arrowhead at the first point."""
+    r = annot.rect
+    loc = [(x - r.x0, r.y1 - y) for x, y in pts]
+    ops = ["q", "%.3f %.3f %.3f RG %.2f w 1 J 1 j" % (tuple(color) + (LEADER_WIDTH,))]
+    ops.append("%.2f %.2f m " % loc[0] + " ".join("%.2f %.2f l" % p for p in loc[1:]) + " S")
+    (tx, ty), (nx, ny) = loc[0], loc[1]
+    dx, dy = nx - tx, ny - ty
+    n = (dx * dx + dy * dy) ** 0.5 or 1.0
+    dx, dy = dx / n, dy / n
+    L, W = ARROW_LEN, ARROW_LEN * 0.45
+    for sgn in (1, -1):
+        ops.append("%.2f %.2f m %.2f %.2f l S" % (
+            tx + L * dx - sgn * W * dy, ty + L * dy + sgn * W * dx, tx, ty))
+    ops.append("Q")
+    ap = doc.get_new_xref()
+    doc.update_object(ap, "<< /Type /XObject /Subtype /Form /BBox [0 0 %.3f %.3f] >>"
+                      % (r.width, r.height))
+    doc.update_stream(ap, "\n".join(ops).encode("latin-1"))
+    doc.xref_set_key(annot.xref, "AP", "<< /N %d 0 R >>" % ap)
+
+
+def margo_data(doc, xref):
+    k = doc.xref_get_key(xref, "MargoData")
+    if k[0] != "string":
+        return None
+    try:
+        return json.loads(k[1])
+    except ValueError:
+        return None
+
+
+def remove_annot(page, xref):
+    """Delete an annotation; for a comment, also its leader line."""
+    doc = page.parent
+    a = find_annot(page, xref)
+    if a is None:
+        return
+    d = margo_data(doc, xref)
+    page.delete_annot(a)
+    cid = d.get("id") if d else None
+    if cid:
+        for l in [x.xref for x in page.annots() if x.type[1] == "PolyLine"]:
+            ld = margo_data(doc, l)
+            if ld and ld.get("kind") == "leader" and ld.get("id") == cid:
+                page.delete_annot(find_annot(page, l))
+
+
+# ======================================================== leader routing
+class InkMap:
+    """Where the page has ink, with prefix sums for fast segment tests."""
+    S = 2                                   # pixels per pt
+
+    def __init__(self, page):
+        s = self.S
+        dark, _, _ = occupancy(page, s)
+        # ink itself costs fully; being very close to ink costs a little, so
+        # that lines run in the middle of the gaps between text lines
+        ink = (10 * _dilate(dark, 2).astype(np.int32)       # within 1 pt: like ink
+               + 4 * _dilate(dark, 5).astype(np.int32))      # within 2.5 pt: avoid
+        self.h, self.w = ink.shape
+        self.rc = np.zeros((self.h, self.w + 1), dtype=np.int32)
+        self.rc[:, 1:] = np.cumsum(ink, axis=1)
+        self.cc = np.zeros((self.h + 1, self.w), dtype=np.int32)
+        self.cc[1:, :] = np.cumsum(ink, axis=0)
+        self.width, self.height = self.w / s, self.h / s
+
+    def _ix(self, x):
+        return np.clip(np.round(np.asarray(x, dtype=float) * self.S).astype(int), 0, self.w - 1)
+
+    def _iy(self, y):
+        return np.clip(np.round(np.asarray(y, dtype=float) * self.S).astype(int), 0, self.h - 1)
+
+    def hink(self, y, x0, x1):
+        """pt of ink along the horizontal segment(s) y, x0..x1 (broadcasting)."""
+        yi = self._iy(y)
+        a = self._ix(np.minimum(x0, x1))
+        b = self._ix(np.maximum(x0, x1))
+        return (self.rc[yi, b + 1] - self.rc[yi, a]) / (10.0 * self.S)
+
+    def vink(self, x, y0, y1):
+        xi = self._ix(x)
+        a = self._iy(np.minimum(y0, y1))
+        b = self._iy(np.maximum(y0, y1))
+        return (self.cc[b + 1, xi] - self.cc[a, xi]) / (10.0 * self.S)
+
+
+def _simplify(pts):
+    out = []
+    for p in pts:
+        p = (round(float(p[0]), 2), round(float(p[1]), 2))
+        if out and abs(out[-1][0] - p[0]) < 0.05 and abs(out[-1][1] - p[1]) < 0.05:
+            continue
+        out.append(p)
+    i = 1
+    while i < len(out) - 1:                 # drop middle points of straight runs
+        (x0, y0), (x1, y1), (x2, y2) = out[i - 1], out[i], out[i + 1]
+        if (abs(x0 - x1) < 0.05 and abs(x1 - x2) < 0.05) or \
+           (abs(y0 - y1) < 0.05 and abs(y1 - y2) < 0.05):
+            out.pop(i)
+        else:
+            i += 1
+    return out
+
+
+def route_leader(ink, ax, ay, box, w_ink=30.0, w_turn=6.0):
+    """Orthogonal path from the anchor (ax, ay) to the edge of box, preferring
+    the white gaps between text lines. Tries every route of the form
+    vertical-horizontal-vertical-horizontal and keeps the cheapest
+    (length + ink crossed + turns)."""
+    B = fitz.Rect(box)
+    if B.contains(fitz.Point(ax, ay)):
+        return []
+    step = 0.5
+    if B.x0 > ax + 2 or B.x1 < ax - 2:              # box to the side: enter left/right
+        xe = B.x0 if B.x0 > ax else B.x1
+        sg = 1.0 if xe > ax else -1.0
+        Y = np.arange(max(1.0, ay - LEADER_SEARCH), min(ink.height - 1, ay + LEADER_SEARCH), step)
+        X = np.append(np.arange(ax + sg * step, xe, sg * step), xe)
+        ye = np.clip(Y, B.y0 + 2, B.y1 - 2)
+        YY, XX, YE = Y[:, None], X[None, :], ye[:, None]
+        v1 = (np.abs(Y - ay) + w_ink * ink.vink(ax, ay, Y))[:, None]
+        h1 = np.abs(XX - ax) + w_ink * ink.hink(YY, ax, XX)
+        v2 = np.abs(YE - YY) + w_ink * ink.vink(XX, YY, YE) * (np.abs(YE - YY) > 0.1)
+        h2 = np.abs(xe - XX) + w_ink * ink.hink(YE, XX, xe) * (np.abs(xe - XX) > 0.1)
+        segs = ((np.abs(Y - ay) > 0.1)[:, None] + 1 + (np.abs(YE - YY) > 0.1)
+                + (np.abs(xe - XX) > 0.1))
+        cost = v1 + h1 + v2 + h2 + w_turn * (segs - 1)
+        iy, ix = np.unravel_index(int(np.argmin(cost)), cost.shape)
+        yg, xc, y_e = Y[iy], X[ix], ye[iy]
+        pts = [(ax, ay), (ax, yg), (xc, yg), (xc, y_e), (xe, y_e)]
+    else:                                           # box above/below: enter top/bottom
+        ye = B.y0 if B.y0 > ay else B.y1
+        sg = 1.0 if ye > ay else -1.0
+        Y = np.append(np.arange(ay, ye, sg * step), ye)
+        X = np.arange(B.x0 + 2, B.x1 - 2 + 1e-6, step)
+        if not len(X):
+            X = np.array([(B.x0 + B.x1) / 2])
+        YY, XX = Y[:, None], X[None, :]
+        v1 = (np.abs(Y - ay) + w_ink * ink.vink(ax, ay, Y))[:, None]
+        h1 = np.abs(XX - ax) + w_ink * ink.hink(YY, ax, XX) * (np.abs(XX - ax) > 0.1)
+        v2 = np.abs(ye - YY) + w_ink * ink.vink(XX, YY, ye) * (np.abs(ye - YY) > 0.1)
+        segs = ((np.abs(Y - ay) > 0.1)[:, None] + (np.abs(XX - ax) > 0.1)
+                + (np.abs(ye - YY) > 0.1))
+        cost = v1 + h1 + v2 + w_turn * np.maximum(segs - 1, 0)
+        iy, ix = np.unravel_index(int(np.argmin(cost)), cost.shape)
+        yg, xc = Y[iy], X[ix]
+        pts = [(ax, ay), (ax, yg), (xc, yg), (xc, ye)]
+    return _simplify(pts)
+
+
+def lighter(rgb, k=None):
+    """Mix a color with white (highlights look better pale)."""
+    k = HIGHLIGHT_LIGHTEN if k is None else k
+    return tuple(c + (1.0 - c) * k for c in rgb)
+
+
+MARKUP_TYPES = {"Highlight": "highlight", "Underline": "underline",
+                "StrikeOut": "strikeout", "Squiggly": "squiggly"}
+
+
+def write_highlight(page, rects, color, style="highlight", raw=False):
+    """Text markup: highlight, underline, strikeout or squiggly (wavy) line."""
+    add = {"highlight": page.add_highlight_annot, "underline": page.add_underline_annot,
+           "strikeout": page.add_strikeout_annot, "squiggly": page.add_squiggly_annot}[style]
+    if style == "highlight" and not raw:
+        color = lighter(color)
+    annot = add(quads=[fitz.Rect(r).quad for r in rects])
+    annot.set_colors(stroke=tuple(color))
+    annot.set_info(title=AUTHOR)
+    annot.update()
+    return annot.xref
+
+
+def write_ink(page, strokes, color=INK_COLOR, width=INK_WIDTH):  # noqa
+    annot = page.add_ink_annot([[(float(x), float(y)) for x, y in st] for st in strokes])
+    annot.set_colors(stroke=tuple(color))
+    annot.set_border(width=width)
+    annot.set_info(title=AUTHOR)
+    annot.update()
+    return annot.xref
+
+
+def write_line(page, p1, p2, color=INK_COLOR, width=INK_WIDTH):
+    annot = page.add_line_annot(fitz.Point(*p1), fitz.Point(*p2))
+    annot.set_colors(stroke=tuple(color))
+    annot.set_border(width=width)
+    annot.set_info(title=AUTHOR)
+    annot.update()
+    return annot.xref
+
+
+def find_annot(page, xref):
+    for a in page.annots():
+        if a.xref == xref:
+            return a
+    return None
+
+
+def snapshot(doc, annot):
+    """Everything needed to re-create an annotation made by Margo (None if
+    it is somebody else's annotation)."""
+    t = annot.type[1]
+    stroke = (annot.colors or {}).get("stroke") or INK_COLOR
+    width = (annot.border or {}).get("width", INK_WIDTH)
+    if width is None or width < 0:
+        width = INK_WIDTH
+    if t == "FreeText":
+        d = margo_data(doc, annot.xref)
+        return {"kind": "comment", "data": d, "xref": annot.xref} if d else None
+    if t in MARKUP_TYPES:
+        v = annot.vertices or []
+        rects = [list(fitz.Quad(*v[i:i + 4]).rect) for i in range(0, len(v) - 3, 4)]
+        return {"kind": "highlight", "style": MARKUP_TYPES[t], "rects": rects,
+                "color": stroke, "xref": annot.xref}
+    if t == "Ink":
+        return {"kind": "ink", "strokes": annot.vertices, "color": stroke,
+                "width": width, "xref": annot.xref}
+    if t == "Line":
+        v = annot.vertices
+        return {"kind": "line", "pts": [v[0], v[1]], "color": stroke,
+                "width": width, "xref": annot.xref}
+    return None
+
+
+class _Lay:
+    def __init__(self, fs, lines, marks):
+        self.fs, self.lines, self.marks = fs, lines, marks
+
+
+def recreate(page, snap):
+    k = snap["kind"]
+    if k == "comment":
+        d = snap["data"]
+        rect = fitz.Rect(d["rect"])
+        if "lines" in d:
+            lay = _Lay(d["fs"], [tuple(l) for l in d["lines"]], [tuple(m) for m in d["marks"]])
+        else:
+            lay = FreeSpace(page, rect).fit(d["text"]) or _Lay(COMMENT_MIN_FS, [], [])
+        return write_comment(page, rect, d["text"], lay, d.get("color", COMMENT_COLOR),
+                             anchor=d.get("anchor"), leader=d.get("leader"))
+    if k == "highlight":
+        return write_highlight(page, snap["rects"], snap["color"], snap.get("style", "highlight"),
+                               raw=True)
+    if k == "ink":
+        return write_ink(page, snap["strokes"], snap["color"], snap["width"])
+    if k == "line":
+        return write_line(page, snap["pts"][0], snap["pts"][1], snap["color"], snap["width"])
+    return None
+
+
+def _seg_dist(p, a, b):
+    ax, ay = a
+    bx, by = b
+    dx, dy = bx - ax, by - ay
+    L = dx * dx + dy * dy
+    t = 0.0 if L == 0 else max(0.0, min(1.0, ((p[0] - ax) * dx + (p[1] - ay) * dy) / L))
+    return ((p[0] - ax - t * dx) ** 2 + (p[1] - ay - t * dy) ** 2) ** 0.5
+
+
+def annot_at(page, x, y):
+    """xref of the topmost annotation under (x, y), or None."""
+    hit = None
+    for a in page.annots():
+        t = a.type[1]
+        if t in MARKUP_TYPES:
+            v = a.vertices or []
+            if any(fitz.Quad(*v[i:i + 4]).rect.contains(fitz.Point(x, y))
+                   for i in range(0, len(v) - 3, 4)):
+                hit = a.xref
+        elif t in ("Ink", "Line", "PolyLine"):
+            if t == "PolyLine" and (margo_data(page.parent, a.xref) or {}).get("kind") == "leader":
+                continue                    # leader lines belong to their comment
+            v = a.vertices or []
+            strokes = v if (v and isinstance(v[0], list)) else [v]
+            for st in strokes:
+                if any(_seg_dist((x, y), st[i], st[i + 1]) < 4 for i in range(len(st) - 1)):
+                    hit = a.xref
+        elif t == "FreeText" and (margo_data(page.parent, a.xref) or {}).get("lines"):
+            if comment_box(margo_data(page.parent, a.xref)).contains(fitz.Point(x, y)):
+                hit = a.xref
+        elif a.rect.contains(fitz.Point(x, y)):
+            hit = a.xref
+    return hit
+
+
+def comment_box(d):
+    """Visible area of a Margo comment, from its stored data."""
+    lay = _Lay(d["fs"], [tuple(l) for l in d["lines"]], [tuple(m) for m in d.get("marks", [])])
+    r = text_box(lay, fitz.Rect(d["rect"])) or fitz.Rect(d["rect"])
+    return fitz.Rect(r.x0 - 2, r.y0 - 2, r.x1 + 2, r.y1 + 2)
+
+
+# ======================================================== characters, for highlighting
+class PageText:
+    """Characters of a page in reading order, with their (block, line)."""
+
+    def __init__(self, page):
+        boxes, keys, chars = [], [], []
+        for b in page.get_text("rawdict")["blocks"]:
+            if b.get("type", 0) != 0:
+                continue
+            for li, line in enumerate(b["lines"]):
+                for span in line["spans"]:
+                    for ch in span["chars"]:
+                        boxes.append(ch["bbox"])
+                        keys.append((b["number"], li))
+                        chars.append(ch["c"])
+        self.arr = np.array(boxes, dtype=float).reshape(-1, 4)
+        self.keys = keys
+        self.chars = chars
+
+    def search(self, query, case=False, word=False):
+        """Character ranges (i, j) matching query; lines are joined with a
+        space and words hyphenated across lines are put back together."""
+        if not hasattr(self, "_flat"):
+            buf, idx = [], []
+            for n, ch in enumerate(self.chars):
+                if n and self.keys[n] != self.keys[n - 1]:
+                    if buf and buf[-1] == "-" and ch.islower():
+                        buf.pop()
+                        idx.pop()
+                    elif buf and not buf[-1].isspace():
+                        buf.append(" ")
+                        idx.append(-1)
+                if ch.isspace():
+                    if buf and buf[-1].isspace():
+                        continue
+                    ch = " "
+                buf.append(ch)
+                idx.append(n)
+            self._flat, self._idx = "".join(buf), idx
+        q = re.escape(" ".join(query.split())).replace("\\ ", "\\s+")
+        if word:
+            q = r"(?<!\w)" + q + r"(?!\w)"
+        out = []
+        for m in re.finditer(q, self._flat, 0 if case else re.IGNORECASE):
+            ids = [self._idx[k] for k in range(m.start(), m.end()) if self._idx[k] >= 0]
+            if ids:
+                out.append((ids[0], ids[-1]))
+        return out
+
+    def text(self, i, j):
+        """The text of characters i..j, joining lines (and undoing hyphenation)."""
+        if i > j:
+            i, j = j, i
+        out = []
+        for n in range(i, j + 1):
+            if n > i and self.keys[n] != self.keys[n - 1]:
+                if self.keys[n][0] != self.keys[n - 1][0]:
+                    out.append("\n")
+                elif out and out[-1] == "-" and self.chars[n].islower():
+                    out.pop()
+                elif out and not out[-1].isspace():
+                    out.append(" ")
+            out.append(self.chars[n])
+        return "".join(out).strip()
+
+    def nearest(self, x, y):
+        if not len(self.keys):
+            return None
+        a = self.arr
+        dx = np.maximum(np.maximum(a[:, 0] - x, 0), x - a[:, 2])
+        dy = np.maximum(np.maximum(a[:, 1] - y, 0), y - a[:, 3])
+        return int(np.argmin(dx * dx + 4 * dy * dy))
+
+    def line_rects(self, i, j):
+        if i > j:
+            i, j = j, i
+        groups = OrderedDict()
+        for n in range(i, j + 1):
+            r = fitz.Rect(*self.arr[n].tolist())
+            k = self.keys[n]
+            groups[k] = groups[k] | r if k in groups else r
+        return [r for r in groups.values() if r.width > 0]
+
+
+# ======================================================== GUI
+_PREVIEW_FAMILY = None
+
+
+def preview_family():
+    """Register PyMuPDF's Helvetica with Qt, so the preview has the exact
+    widths of the text that will be written into the PDF."""
+    global _PREVIEW_FAMILY
+    if _PREVIEW_FAMILY is None:
+        fid = QFontDatabase.addApplicationFontFromData(QByteArray(bytes(HELV.buffer)))
+        fams = QFontDatabase.applicationFontFamilies(fid) if fid >= 0 else []
+        _PREVIEW_FAMILY = fams[0] if fams else "Helvetica"
+    return _PREVIEW_FAMILY
+
+
+class CommentSession:
+    def __init__(self, pno, rect, space, text="", orig=None, anchor=None):
+        self.pno, self.rect, self.space = pno, rect, space
+        self.orig = orig                 # snapshot of the comment being edited
+        self.anchor_pt = anchor          # point in the text the comment refers to
+        lay = space.fit(text)
+        if lay is None:                  # should not happen; keep what fits
+            text, lay = "", space.fit("")
+        self.text, self.layout = text, lay
+        self.cur = len(text)             # cursor position in text
+        self.anchor = None               # other end of the selection
+        self.carets = lay.carets(text) if lay else [(rect.x0, rect.y0)]
+
+    def sel(self):
+        if self.anchor is None or self.anchor == self.cur:
+            return None
+        return (min(self.anchor, self.cur), max(self.anchor, self.cur))
+
+
+def _dist(a, b):
+    return ((a.x() - b.x()) ** 2 + (a.y() - b.y()) ** 2) ** 0.5
+
+
+class PageWidget(QWidget):
+    def __init__(self, viewer, pno):
+        super().__init__()
+        self.viewer, self.pno = viewer, pno
+        self.setFocusPolicy(Qt.ClickFocus)
+        self.setMouseTracking(True)       # for link hovering
+
+    def paintEvent(self, ev):
+        p = QPainter(self)
+        p.drawImage(QPointF(0, 0), self.viewer.page_image(self.pno))
+        self.viewer.paint_overlay(p, self.pno)
+        p.end()
+
+    def event(self, e):
+        # while typing a comment, plain keys must not trigger tool shortcuts
+        if (e.type() == QEvent.ShortcutOverride and self.viewer.session is not None
+                and not (e.modifiers() & (Qt.ControlModifier | Qt.AltModifier))):
+            e.accept()
+            return True
+        return super().event(e)
+
+    def keyPressEvent(self, e):
+        if not self.viewer.key_press(e):
+            super().keyPressEvent(e)
+
+    def mousePressEvent(self, e):
+        self.viewer.mouse_press(self.pno, e)
+
+    def mouseMoveEvent(self, e):
+        self.viewer.mouse_move(self.pno, e)
+
+    def mouseReleaseEvent(self, e):
+        self.viewer.mouse_release(self.pno, e)
+
+    def mouseDoubleClickEvent(self, e):
+        self.viewer.double_click(self.pno, e)
+
+
+class Viewer(QScrollArea):
+    HINTS = {
+        "view": "Drag to move, click a link to follow it (Alt+Left = back). Click an "
+                "annotation to select it (Del deletes); double-click a comment to edit it.",
+        "comment": "Drag a rectangle and type. Click on a word first to add an arrow to it. "
+                   "Click a comment to select it (drag = move, Del = delete, "
+                   "double-click = edit).",
+        "highlight": "Drag over the text to mark it. H highlight, U underline, X strike out, "
+                     "W wavy underline; keys 1-6 change the color.",
+        "select": "Drag over the text to select it; Ctrl+C copies (middle-click pastes too). "
+                  "Right-click the selection to copy or highlight it.",
+        "draw": "Draw freely; hold the mouse still for half a second to make a straight line.",
+    }
+    CURSORS = {"view": Qt.OpenHandCursor, "comment": Qt.CrossCursor,
+               "highlight": Qt.IBeamCursor, "draw": Qt.CrossCursor,
+               "select": Qt.IBeamCursor}
+
+    def __init__(self, win):
+        super().__init__()
+        self.win = win
+        self.container = QWidget()
+        self.vbox = QVBoxLayout(self.container)
+        self.vbox.setSpacing(10)
+        self.vbox.setContentsMargins(10, 10, 10, 10)
+        self.vbox.setAlignment(Qt.AlignHCenter)
+        self.setWidget(self.container)
+        self.setWidgetResizable(True)
+        self.setBackgroundRole(QPalette.Dark)
+
+        self.doc = None
+        self.path = None
+        self.zoom = 1.5
+        self.pages = []
+        self.rows = []
+        self.facing = False
+        self.cache = OrderedDict()
+        self.texts = {}
+        self.links = {}
+        self.tool = "view"
+        self.mark_style = "highlight"
+        self.colors = {"highlight": 0, "underline": 5, "strikeout": 5, "squiggly": 5,
+                       "draw": 5}
+        self.session = None
+        self.drag = None
+        self.undo = []
+        self.saved_len = 0
+        self.stamp = None
+        self.pending = None
+        self.asking = False
+        self.back, self.fwd = [], []
+        self.hover_link = False
+        self._slider_from = None
+        self.presentation = None
+        self.find_hits = []              # [(pno, Rect)] matches of the text search
+        self.find_cur = -1
+        self.find_query = ""
+        self.text_sel = None             # (pno, i, j, rects) selected page text
+        self.sel_annot = None            # (pno, xref, rect) selected annotation
+        self.pending_anchor = None       # (pno, QPointF, current mouse QPointF)
+
+        self.hold_timer = QTimer(self)
+        self.hold_timer.setSingleShot(True)
+        self.hold_timer.timeout.connect(self.on_hold)
+        self.poll = QTimer(self)
+        self.poll.timeout.connect(self.check_file)
+        self.poll.start(POLL_MS)
+        vb = self.verticalScrollBar()
+        vb.valueChanged.connect(lambda _: self.win.update_counter())
+        vb.sliderPressed.connect(self._slider_pressed)
+        vb.sliderReleased.connect(self._slider_released)
+
+    # ---------------------------------------------------- state
+    @property
+    def dirty(self):
+        return len(self.undo) != self.saved_len
+
+    def status(self, msg):
+        self.win.statusBar().showMessage(msg)
+
+    def changed(self):
+        self.win.update_title()
+        self.win.refresh_comments()
+
+    def all_comments(self):
+        """[(pno, xref, text, rect, editable)] for every comment-like annotation."""
+        out = []
+        if not self.doc:
+            return out
+        for pno in range(self.doc.page_count):
+            page = self.doc[pno]
+            for a in page.annots():
+                d = margo_data(self.doc, a.xref)
+                if d and "text" in d:
+                    out.append((pno, a.xref, d["text"], comment_box(d) if d.get("lines")
+                                else fitz.Rect(d["rect"]), True))
+                elif a.type[1] in ("Text", "FreeText") or (a.info.get("content") or "").strip():
+                    if d and d.get("kind") == "leader":
+                        continue
+                    txt = (a.info.get("content") or "").strip()
+                    if txt:
+                        out.append((pno, a.xref, txt, fitz.Rect(a.rect), False))
+            del page
+        out.sort(key=lambda c: (c[0], round(c[3].y0), c[3].x0))   # reading order
+        return out
+
+    def show_comment(self, pno, xref, rect):
+        """Scroll to a comment and select it."""
+        self.commit_comment()
+        self.go_to(pno, max(0.0, rect.y0 - 40))
+        w = self.pages[pno]
+        left = w.mapTo(self.container, QPoint(0, 0)).x()
+        cx = left + (rect.x0 + rect.x1) / 2 * self.zoom
+        hb = self.horizontalScrollBar()
+        if not (hb.value() + 20 <= cx <= hb.value() + self.viewport().width() - 20):
+            hb.setValue(int(cx - self.viewport().width() / 2))
+        if margo_data(self.doc, xref):
+            self.select_annot(pno, xref)
+
+    # ---------------------------------------------------- loading
+    def load(self, path, keep_pos=False):
+        doc = fitz.open(path)
+        if doc.page_count == 0:
+            doc.close()
+            raise RuntimeError("the file has no pages")
+        new_file = os.path.abspath(path) != self.path
+        pos = self.save_pos() if keep_pos else None
+        if self.doc is not None:
+            self.doc.close()
+        self.doc, self.path = doc, os.path.abspath(path)
+        self.stamp, self.pending = self.file_stamp(), None
+        self.session = self.drag = None
+        self.text_sel = self.pending_anchor = self.sel_annot = None
+        self.find_hits, self.find_cur, self.find_query = [], -1, ""
+        self.undo, self.saved_len = [], 0
+        self.texts.clear()
+        self.links.clear()
+        self.cache.clear()
+        if new_file:
+            self.back, self.fwd = [], []
+        for w in self.pages:
+            w.setParent(None)
+            w.deleteLater()
+        self.pages = []
+        for pno in range(doc.page_count):
+            w = PageWidget(self, pno)
+            w.setCursor(self.CURSORS[self.tool])
+            self.pages.append(w)
+        self.build_rows()
+        self.apply_sizes()
+        if keep_pos:
+            self.restore_pos(pos)
+            self.status("Reloaded (file changed on disk).")
+        else:
+            QTimer.singleShot(0, self.fit_width)
+            self.status(self.HINTS[self.tool])
+        self.changed()
+        QTimer.singleShot(50, self.win.update_counter)
+
+    def file_stamp(self):
+        try:
+            st = os.stat(self.path)
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+
+    def check_file(self):
+        if not self.path or self.asking:
+            return
+        st = self.file_stamp()
+        if st is None or st == self.stamp:
+            self.pending = None
+            return
+        if st != self.pending:          # wait until the file stops changing
+            self.pending = st
+            return
+        if self.dirty or (self.session and self.session.text):
+            self.asking = True
+            ans = QMessageBox.question(
+                self.win, "File changed",
+                "The PDF changed on disk. Reload it and discard your unsaved annotations?")
+            self.asking = False
+            if ans != QMessageBox.Yes:
+                self.stamp, self.pending = st, None
+                return
+        try:
+            self.load(self.path, keep_pos=True)
+        except Exception:
+            pass                        # probably still being written: retry later
+
+    # ---------------------------------------------------- geometry
+    def build_rows(self):
+        """Put the pages in rows: one per row, or two side by side (facing)."""
+        for w in self.pages:
+            w.setParent(None)
+        for r in self.rows:
+            r.setParent(None)
+            r.deleteLater()
+        self.rows = []
+        step = 2 if self.facing else 1
+        for i in range(0, len(self.pages), step):
+            row = QWidget()
+            h = QHBoxLayout(row)
+            h.setContentsMargins(0, 0, 0, 0)
+            h.setSpacing(10)
+            h.setAlignment(Qt.AlignHCenter)
+            for w in self.pages[i:i + step]:
+                h.addWidget(w)
+                w.show()
+            self.vbox.addWidget(row)
+            self.rows.append(row)
+
+    def set_facing(self, on):
+        if on == self.facing:
+            return
+        pos = self.save_pos()
+        self.facing = on
+        if self.doc:
+            self.build_rows()
+            self.fit_width()
+            self.restore_pos(pos)
+
+    def page_top(self, w):
+        return w.mapTo(self.container, QPoint(0, 0)).y()
+
+    def current_page(self):
+        """Page at the middle of the window."""
+        if not self.pages:
+            return 0
+        y = self.verticalScrollBar().value() + self.viewport().height() / 2
+        best, best_top = 0, None
+        for w in self.pages:                 # in facing mode: the left page of the row
+            top = self.page_top(w)
+            if top <= y and (best_top is None or top > best_top):
+                best, best_top = w.pno, top
+        return best
+
+    def apply_sizes(self):
+        for w in self.pages:
+            r = self.doc[w.pno].rect
+            w.setFixedSize(int(r.width * self.zoom + 0.5), int(r.height * self.zoom + 0.5))
+        self.cache.clear()
+
+    def save_pos(self):
+        if not self.pages:
+            return None
+        y = self.verticalScrollBar().value()
+        for w in self.pages:
+            top = self.page_top(w)
+            if top + w.height() > y:
+                return (w.pno, (y - top) / max(1, w.height()))
+        return (len(self.pages) - 1, 0.0)
+
+    def restore_pos(self, pos):
+        if not pos or not self.pages:
+            return
+
+        def go():
+            pno, f = pos[0], pos[1]
+            w = self.pages[min(pno, len(self.pages) - 1)]
+            self.verticalScrollBar().setValue(int(self.page_top(w) + f * w.height()))
+            if len(pos) > 2:
+                self.horizontalScrollBar().setValue(pos[2])
+        self.vbox.activate()
+        for r in self.rows:
+            r.layout().activate()
+        go()
+        QTimer.singleShot(0, go)
+
+    def set_zoom(self, z):
+        if not self.doc:
+            return
+        pos = self.save_pos()
+        self.zoom = max(0.25, min(8.0, z))
+        self.apply_sizes()
+        self.restore_pos(pos)
+        self.win.update_zoom()
+
+    def actual_size(self):
+        """Zoom at which the page appears at its real (printed) size."""
+        return self.logicalDpiY() / 72.0
+
+    def percent(self):
+        return 100.0 * self.zoom / self.actual_size()
+
+    def set_percent(self, pc):
+        self.set_zoom(pc / 100.0 * self.actual_size())
+
+    def zoom_step(self, direction):
+        """Smooth steps of 10%, landing on round values (90, 100, 110, ...)."""
+        pc = self.percent()
+        step = 10 if pc < 200 else 25
+        if direction > 0:
+            new = (math.floor(pc / step + 1e-6) + 1) * step
+        else:
+            new = (math.ceil(pc / step - 1e-6) - 1) * step
+        self.set_percent(max(10, new))
+
+    def fit_width(self):
+        if not self.doc:
+            return
+        maxw = max(self.doc[i].rect.width for i in range(self.doc.page_count))
+        avail = self.viewport().width() - 2 * self.vbox.contentsMargins().left() - 4
+        if not self.verticalScrollBar().isVisible():
+            avail -= self.verticalScrollBar().sizeHint().width()
+        if self.facing and self.doc.page_count > 1:
+            self.set_zoom((avail - 12) / (2 * maxw))
+        else:
+            self.set_zoom(avail / maxw)
+
+    def wheelEvent(self, e):
+        if e.modifiers() & Qt.ControlModifier:
+            self.set_zoom(self.zoom * 1.1 ** (e.angleDelta().y() / 120))
+            e.accept()
+        else:
+            super().wheelEvent(e)
+
+    # ---------------------------------------------------- history and links
+    def cur_pos(self):
+        p = self.save_pos()
+        return None if p is None else (p[0], p[1], self.horizontalScrollBar().value())
+
+    def push_history(self, pos=None):
+        pos = pos or self.cur_pos()
+        if pos is None:
+            return
+        if not self.back or self.back[-1] != pos:
+            self.back.append(pos)
+            del self.back[:-100]
+        self.fwd.clear()
+        self.win.update_nav()
+
+    def go_back(self):
+        if not self.back:
+            self.status("No earlier position.")
+            return
+        self.fwd.append(self.cur_pos())
+        self.restore_pos(self.back.pop())
+        self.win.update_nav()
+
+    def go_forward(self):
+        if not self.fwd:
+            self.status("No later position.")
+            return
+        self.back.append(self.cur_pos())
+        self.restore_pos(self.fwd.pop())
+        self.win.update_nav()
+
+    def go_to(self, pno, y=None):
+        """Jump to page pno (0-based), y in page coordinates."""
+        if not self.doc or not (0 <= pno < len(self.pages)):
+            return
+        self.push_history()
+        self.vbox.activate()
+        for r in self.rows:
+            r.layout().activate()
+        w = self.pages[pno]
+        top = self.page_top(w) + (y * self.zoom - 30 if y is not None else -5)
+        self.verticalScrollBar().setValue(int(max(0, top)))
+
+    def _slider_pressed(self):
+        self._slider_from = (self.cur_pos(), self.verticalScrollBar().value())
+
+    def _slider_released(self):
+        if self._slider_from and abs(self.verticalScrollBar().value()
+                                     - self._slider_from[1]) > self.viewport().height():
+            self.push_history(self._slider_from[0])
+        self._slider_from = None
+
+    def page_links(self, pno):
+        if pno not in self.links:
+            self.links[pno] = self.doc[pno].get_links()
+        return self.links[pno]
+
+    def link_at(self, pno, pt):
+        for l in self.page_links(pno):
+            if l["from"].contains(fitz.Point(pt.x(), pt.y())):
+                return l
+        return None
+
+    def link_text(self, l):
+        if l.get("kind") == fitz.LINK_URI:
+            return l.get("uri", "")
+        if l.get("page", -1) is not None and l.get("page", -1) >= 0:
+            return "Go to page %d" % (l["page"] + 1)
+        if l.get("kind") == fitz.LINK_GOTOR:
+            return "Link to file %s" % l.get("file", "")
+        return str(l.get("name", "link"))
+
+    def follow(self, l):
+        k = l.get("kind")
+        page = l.get("page", -1)
+        if k == fitz.LINK_URI:
+            QDesktopServices.openUrl(QUrl(l.get("uri", "")))
+            self.status("Opening %s" % l.get("uri", ""))
+        elif page is not None and page >= 0:
+            to = l.get("to")
+            y = None
+            if to is not None and (to.x or to.y):
+                y = to.y
+                if k == fitz.LINK_NAMED:   # named destinations come in PDF coordinates
+                    y = (fitz.Point(to) * ~self.doc[page].transformation_matrix).y
+            self.go_to(page, y)
+        elif k == fitz.LINK_NAMED:
+            name = str(l.get("name", ""))
+            cur = self.save_pos()[0]
+            target = {"NextPage": cur + 1, "PrevPage": cur - 1, "FirstPage": 0,
+                      "LastPage": len(self.pages) - 1}.get(name)
+            if target is not None:
+                self.go_to(max(0, min(len(self.pages) - 1, target)))
+            elif name in ("GoBack", "Back"):
+                self.go_back()
+            elif name in ("GoForward", "Forward"):
+                self.go_forward()
+        elif k == fitz.LINK_GOTOR:
+            self.status("Links to other files are not supported yet: %s" % l.get("file", ""))
+
+    def present(self):
+        if not self.doc:
+            return
+        self.commit_comment()
+        self.presentation = Presentation(self, self.current_page())
+
+    # ---------------------------------------------------- text search
+    def find(self, query, direction=1, case=False, word=False):
+        """Go to the next (direction 1) or previous (-1) match of query."""
+        if not self.doc:
+            return 0, 0
+        query = query.strip()
+        key = (query, case, word)
+        if key != self.find_query:
+            self.find_query = key
+            self.find_hits = []
+            if query:
+                for pno in range(self.doc.page_count):
+                    txt = self.page_text(pno)
+                    for i, j in txt.search(query, case, word):
+                        rects = txt.line_rects(i, j)
+                        if rects:
+                            self.find_hits.append((pno, rects))
+            self.find_cur = -1
+            for w in self.pages:
+                w.update()
+            if not self.find_hits:
+                return 0, 0
+            # start from the page in view
+            here = self.current_page()
+            idx = [i for i, (p_, _) in enumerate(self.find_hits) if p_ >= here]
+            self.find_cur = (idx[0] if idx else 0) if direction > 0 else \
+                ([i for i, (p_, _) in enumerate(self.find_hits) if p_ <= here] or
+                 [len(self.find_hits) - 1])[-1]
+        elif self.find_hits:
+            self.find_cur = (self.find_cur + direction) % len(self.find_hits)
+        if not self.find_hits:
+            return 0, 0
+        pno, rects = self.find_hits[self.find_cur]
+        self.scroll_to_rect(pno, rects[0])
+        for w in self.pages:
+            w.update()
+        return self.find_cur + 1, len(self.find_hits)
+
+    def clear_find(self):
+        self.find_hits, self.find_cur, self.find_query = [], -1, None
+        for w in self.pages:
+            w.update()
+
+    def scroll_to_rect(self, pno, r):
+        """Make a page rectangle visible (centered if it was out of view)."""
+        self.vbox.activate()
+        w = self.pages[pno]
+        pos = w.mapTo(self.container, QPoint(0, 0))
+        cy = pos.y() + (r.y0 + r.y1) / 2 * self.zoom
+        cx = pos.x() + (r.x0 + r.x1) / 2 * self.zoom
+        vb, hb = self.verticalScrollBar(), self.horizontalScrollBar()
+        H, W = self.viewport().height(), self.viewport().width()
+        if not (vb.value() + 40 <= cy <= vb.value() + H - 40):
+            vb.setValue(int(cy - H / 3))
+        if not (hb.value() + 20 <= cx <= hb.value() + W - 20):
+            hb.setValue(int(cx - W / 2))
+
+    def go_to_page_dialog(self):
+        if not self.doc:
+            return
+        cur = self.current_page() + 1
+        n, ok = QInputDialog.getInt(self.win, "Go to page", "Page:", cur, 1, len(self.pages))
+        if ok:
+            self.go_to(n - 1)
+
+    # ---------------------------------------------------- rendering
+    def page_image(self, pno):
+        if pno in self.cache:
+            self.cache.move_to_end(pno)
+            return self.cache[pno]
+        dpr = self.devicePixelRatioF()
+        m = fitz.Matrix(self.zoom * dpr, self.zoom * dpr)
+        pix = self.doc[pno].get_pixmap(matrix=m, alpha=False)
+        img = QImage(pix.samples, pix.width, pix.height, pix.stride,
+                     QImage.Format_RGB888).copy()
+        img.setDevicePixelRatio(dpr)
+        self.cache[pno] = img
+        while len(self.cache) > 12:
+            self.cache.popitem(last=False)
+        return img
+
+    def refresh(self, pno):
+        self.cache.pop(pno, None)
+        self.pages[pno].update()
+
+    def paint_overlay(self, p, pno):
+        z = self.zoom
+        p.setRenderHint(QPainter.Antialiasing)
+        d = self.drag
+        if d and d.get("pno") == pno:
+            if d["kind"] == "rect":
+                p.setPen(QPen(QColor(90, 90, 90), 1, Qt.DashLine))
+                p.setBrush(Qt.NoBrush)
+                p.drawRect(QRectF(d["p0"] * z, d["p1"] * z).normalized())
+            elif d["kind"] == "hl" and self.mark_style != "highlight":
+                c = QColor.fromRgbF(*HIGHLIGHT_COLORS[self.hl_color][1])
+                p.setPen(QPen(c, max(1.0, 0.8 * z)))
+                p.setBrush(Qt.NoBrush)
+                for r in d["rects"]:
+                    x0, x1 = r.x0 * z, r.x1 * z
+                    if self.mark_style == "strikeout":
+                        y = (r.y0 + r.height * 0.55) * z
+                        p.drawLine(QPointF(x0, y), QPointF(x1, y))
+                    elif self.mark_style == "underline":
+                        y = (r.y1 - r.height * 0.12) * z
+                        p.drawLine(QPointF(x0, y), QPointF(x1, y))
+                    else:                                   # wavy
+                        y = (r.y1 - r.height * 0.08) * z
+                        amp, step = 1.2 * z, 2.0 * z
+                        pts, x, up = [], x0, True
+                        while x <= x1:
+                            pts.append(QPointF(x, y - amp if up else y + amp))
+                            x += step
+                            up = not up
+                        if len(pts) > 1:
+                            p.drawPolyline(QPolygonF(pts))
+            elif d["kind"] in ("hl", "tsel"):
+                if d["kind"] == "hl":
+                    c = QColor.fromRgbF(*lighter(HIGHLIGHT_COLORS[self.hl_color][1]))
+                    c.setAlpha(160)
+                else:
+                    c = QColor(60, 120, 255, 80)
+                p.setPen(Qt.NoPen)
+                p.setBrush(c)
+                for r in d["rects"]:
+                    p.drawRect(QRectF(r.x0 * z, r.y0 * z, r.width * z, r.height * z))
+            elif d["kind"] == "ink":
+                c = QColor.fromRgbF(*self.ink_rgb())
+                p.setPen(QPen(c, max(1.0, INK_WIDTH * z), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+                p.setBrush(Qt.NoBrush)
+                if d["straight"]:
+                    p.drawLine(d["pts"][0] * z, d["end"] * z)
+                else:
+                    p.drawPolyline(QPolygonF([q * z for q in d["pts"]]))
+        if self.find_hits:
+            p.setPen(Qt.NoPen)
+            for i, (hp, rects) in enumerate(self.find_hits):
+                if hp != pno:
+                    continue
+                p.setBrush(QColor(255, 120, 0, 150) if i == self.find_cur
+                           else QColor(255, 200, 0, 70))
+                for r in rects:
+                    p.drawRect(QRectF(r.x0 * z - 1, r.y0 * z - 1,
+                                      r.width * z + 2, r.height * z + 2))
+        sa = self.sel_annot
+        if sa and sa[0] == pno:
+            r = sa[2]
+            if d and d.get("kind") == "move":
+                r = fitz.Rect(r) + (d["dx"], d["dy"], d["dx"], d["dy"])
+            p.setPen(QPen(QColor(40, 110, 230), 1.2, Qt.DashLine))
+            p.setBrush(QColor(40, 110, 230, 18))
+            p.drawRect(QRectF((r.x0 - 1.5) * z, (r.y0 - 1.5) * z,
+                              (r.width + 3) * z, (r.height + 3) * z))
+        ts = self.text_sel
+        if ts and ts[0] == pno:
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(60, 120, 255, 80))
+            for r in ts[3]:
+                p.drawRect(QRectF(r.x0 * z, r.y0 * z, r.width * z, r.height * z))
+        pa = self.pending_anchor
+        s = self.session
+        anchor_line = None
+        if pa and pa[0] == pno:
+            end = d["p0"] if (d and d.get("kind") == "rect") else pa[2]
+            anchor_line = (pa[1], end)
+        elif s and s.pno == pno and s.anchor_pt is not None:
+            a = s.anchor_pt
+            r = s.rect
+            end = QPointF(min(max(a.x(), r.x0), r.x1), min(max(a.y(), r.y0), r.y1))
+            anchor_line = (a, end)
+        if anchor_line:
+            c = QColor.fromRgbF(*COMMENT_COLOR)
+            p.setPen(QPen(c, 1, Qt.DashLine))
+            p.setBrush(Qt.NoBrush)
+            p.drawLine(anchor_line[0] * z, anchor_line[1] * z)
+            p.setBrush(c)
+            p.drawEllipse(anchor_line[0] * z, 2.5, 2.5)
+        if s and s.pno == pno:
+            r, lay = s.rect, s.layout
+            p.setPen(QPen(QColor(120, 120, 120), 1, Qt.DashLine))
+            p.setBrush(Qt.NoBrush)
+            p.drawRect(QRectF(r.x0 * z, r.y0 * z, r.width * z, r.height * z))
+            if lay is None:
+                return
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(80, 140, 255, 28))
+            lh = lay.fs * LINE_SPACING
+            for y, x0, x1 in lay.slots:
+                p.drawRect(QRectF(x0 * z, y * z, (x1 - x0) * z, lh * z))
+            p.save()
+            p.scale(z, z)
+            sel = s.sel()
+            if sel:                                   # selection background
+                p.setBrush(QColor(60, 120, 255, 90))
+                for c in range(sel[0], sel[1]):
+                    (x1, b1), (x2, b2) = s.carets[c], s.carets[c + 1]
+                    if abs(b1 - b2) < 0.1 and x2 > x1:
+                        p.drawRect(QRectF(x1, b1 - lay.fs * 0.85, x2 - x1, lay.fs * 1.1))
+            f = QFont(preview_family())
+            f.setHintingPreference(QFont.PreferNoHinting)
+            f.setKerning(False)
+            f.setPointSizeF(lay.fs * 72.0 / self.pages[pno].logicalDpiY())
+            p.setFont(f)
+            c = QColor.fromRgbF(*COMMENT_COLOR)
+            p.setPen(c)
+            for x, b, t in lay.lines + lay.marks:
+                p.drawText(QPointF(x, b), t)
+            if s.carets:
+                cx, cb = s.carets[min(s.cur, len(s.carets) - 1)]
+                p.setPen(QPen(c, 0.6))
+                p.drawLine(QPointF(cx, cb - lay.fs * 0.8), QPointF(cx, cb + lay.fs * 0.2))
+            p.restore()
+
+    # ---------------------------------------------------- tools
+    def set_tool(self, tool):
+        self.commit_comment()
+        self.clear_text_sel()
+        self.clear_annot_sel()
+        if self.pending_anchor:
+            self.pages[self.pending_anchor[0]].update()
+            self.pending_anchor = None
+        self.tool = tool
+        for w in self.pages:
+            w.setCursor(self.CURSORS[tool])
+        self.win.tool_actions[tool].setChecked(True)
+        self.win.sync_options()
+        self.status(self.HINTS[tool])
+
+    def ink_rgb(self):
+        return HIGHLIGHT_COLORS[self.colors["draw"]][1]
+
+    @property
+    def hl_color(self):
+        return self.colors[self.mark_style]
+
+    def color_context(self):
+        return "draw" if self.tool == "draw" else self.mark_style
+
+    def set_hl_color(self, i):
+        if self.tool not in ("highlight", "draw"):
+            self.set_tool("highlight")
+        self.colors[self.color_context()] = i
+        self.win.sync_options()
+        self.status("Color: %s" % HIGHLIGHT_COLORS[i][0])
+
+    def set_mark_style(self, style):
+        self.mark_style = style
+        if self.tool != "highlight":
+            self.set_tool("highlight")
+        self.win.sync_options()
+        self.status("%s: drag over the text." % dict((k, l) for k, l, _ in MARK_STYLES)[style])
+
+    def to_pt(self, e):
+        pos = e.position()
+        return QPointF(pos.x() / self.zoom, pos.y() / self.zoom)
+
+    def page_text(self, pno):
+        if pno not in self.texts:
+            self.texts[pno] = PageText(self.doc[pno])
+        return self.texts[pno]
+
+    def in_session(self, pno, pt):
+        s = self.session
+        return s and s.pno == pno and s.rect.contains(fitz.Point(pt.x(), pt.y()))
+
+    def comment_at(self, pno, pt):
+        xref = annot_at(self.doc[pno], pt.x(), pt.y())
+        if xref and self.doc.xref_get_key(xref, "MargoData")[0] == "string":
+            return xref
+        return None
+
+    def mouse_press(self, pno, e):
+        b = e.button()
+        if b == Qt.BackButton:
+            self.go_back()
+            return
+        if b == Qt.ForwardButton:
+            self.go_forward()
+            return
+        if not self.doc:
+            return
+        pt = self.to_pt(e)
+        if b == Qt.RightButton:
+            if self.in_session(pno, pt):
+                return
+            self.commit_comment()
+            ts = self.text_sel
+            if ts and ts[0] == pno and any(r.contains(fitz.Point(pt.x(), pt.y()))
+                                           for r in ts[3]):
+                self.selection_menu(e.globalPosition().toPoint())
+            elif annot_at(self.doc[pno], pt.x(), pt.y()):
+                self.context_menu(pno, pt, e.globalPosition().toPoint())
+            elif self.tool == "comment":            # quick switch comment <-> mark
+                self.set_tool("highlight")
+            elif self.tool == "highlight":
+                self.set_tool("comment")
+            elif self.tool == "draw":               # cycle the drawing colors
+                self.set_hl_color((self.colors["draw"] + 1) % len(HIGHLIGHT_COLORS))
+            return
+        if b != Qt.LeftButton:
+            return
+        s = self.session
+        if s:
+            if self.in_session(pno, pt):              # cursor / selection inside comment
+                c = self.nearest_caret(pt.x(), pt.y())
+                if not (e.modifiers() & Qt.ShiftModifier):
+                    s.anchor = c
+                elif s.anchor is None:
+                    s.anchor = s.cur
+                self.move_cursor(c)
+                self.drag = {"kind": "csel", "pno": pno}
+                return
+            self.commit_comment()
+        if e.modifiers() & Qt.ControlModifier:
+            l = self.link_at(pno, pt)
+            if l:
+                self.follow(l)
+                return
+        self.clear_text_sel()
+        self.pages[pno].setFocus()
+        t = self.tool
+        if (t in ("view", "comment") and not self.pending_anchor
+                and not (t == "view" and self.link_at(pno, pt))):
+            hit = annot_at(self.doc[pno], pt.x(), pt.y())
+            if t == "comment" and hit and not self.comment_at(pno, pt):
+                hit = None                     # comment tool: only comments are picked
+            if hit:
+                self.select_annot(pno, hit)
+                if self.sel_annot and self.sel_annot[3] == "comment":
+                    self.drag = {"kind": "move", "pno": pno, "xref": hit,
+                                 "start": pt, "dx": 0.0, "dy": 0.0}
+                return
+        self.clear_annot_sel()
+        if t == "view":
+            self.drag = {"kind": "pan", "pno": pno, "start": e.globalPosition(),
+                         "h": self.horizontalScrollBar().value(),
+                         "v": self.verticalScrollBar().value(),
+                         "link": self.link_at(pno, pt)}
+            for w in self.pages:
+                w.setCursor(Qt.ClosedHandCursor)
+        elif t == "comment":
+            self.drag = {"kind": "rect", "pno": pno, "p0": pt, "p1": pt}
+        elif t in ("highlight", "select"):
+            txt = self.page_text(pno)
+            i = txt.nearest(pt.x(), pt.y())
+            if i is None:
+                self.status("No text on this page.")
+                return
+            if not self.on_text(pno, pt, tol=max(2.0, 6.0 / self.zoom)):
+                self.status("Start the drag on the text.")   # clicked in empty space
+                return
+            self.drag = {"kind": "hl" if t == "highlight" else "tsel", "pno": pno,
+                         "i": i, "j": i, "rects": txt.line_rects(i, i)}
+        elif t == "draw":
+            self.drag = {"kind": "ink", "pno": pno, "pts": [pt],
+                         "straight": False, "rest": pt, "end": pt}
+            self.hold_timer.start(HOLD_MS)
+        self.pages[pno].update()
+
+    def hover(self, pno, e):
+        pt = self.to_pt(e)
+        l = None
+        if self.tool == "view" or e.modifiers() & Qt.ControlModifier:
+            l = self.link_at(pno, pt)
+        w = self.pages[pno]
+        if l:
+            w.setCursor(Qt.PointingHandCursor)
+            self.status(self.link_text(l))
+            self.hover_link = True
+        elif self.hover_link:
+            w.setCursor(self.CURSORS[self.tool])
+            self.status(self.HINTS[self.tool])
+            self.hover_link = False
+
+    def mouse_move(self, pno, e):
+        d = self.drag
+        if not d:
+            if self.doc:
+                self.hover(pno, e)
+                pa = self.pending_anchor
+                if pa and pa[0] == pno:
+                    self.pending_anchor = (pno, pa[1], self.to_pt(e))
+                    self.pages[pno].update()
+            return
+        pt = self.to_pt(e)
+        k = d["kind"]
+        if k == "pan":
+            delta = e.globalPosition() - d["start"]
+            self.horizontalScrollBar().setValue(int(d["h"] - delta.x()))
+            self.verticalScrollBar().setValue(int(d["v"] - delta.y()))
+            return
+        if k == "csel":
+            self.move_cursor(self.nearest_caret(pt.x(), pt.y()))
+            return
+        if k == "move":
+            d["dx"], d["dy"] = pt.x() - d["start"].x(), pt.y() - d["start"].y()
+        if k == "rect":
+            d["p1"] = pt
+        elif k in ("hl", "tsel"):
+            txt = self.page_text(pno)
+            j = txt.nearest(pt.x(), pt.y())
+            if j != d["j"]:
+                d["j"] = j
+                d["rects"] = txt.line_rects(d["i"], j)
+        elif k == "ink":
+            if d["straight"]:
+                d["end"] = pt
+            else:
+                d["pts"].append(pt)
+                if _dist(pt, d["rest"]) * self.zoom > 3:   # still moving
+                    d["rest"] = pt
+                    self.hold_timer.start(HOLD_MS)
+        self.pages[pno].update()
+
+    def on_hold(self):
+        d = self.drag
+        if (d and d["kind"] == "ink" and not d["straight"]
+                and _dist(d["pts"][0], d["pts"][-1]) * self.zoom > 8):
+            d["straight"] = True
+            d["end"] = d["pts"][-1]
+            self.pages[d["pno"]].update()
+            self.status("Straight line: release to finish (you can still move the end).")
+
+    def mouse_release(self, pno, e):
+        d, self.drag = self.drag, None
+        self.hold_timer.stop()
+        if not d:
+            return
+        k = d["kind"]
+        page = self.doc[pno]
+        if k == "pan":
+            for w in self.pages:
+                w.setCursor(self.CURSORS[self.tool])
+            moved = (e.globalPosition() - d["start"]).manhattanLength()
+            if moved < 4 and d["link"]:
+                self.follow(d["link"])
+        elif k == "csel":
+            s = self.session
+            if s and s.anchor == s.cur:
+                s.anchor = None
+        elif k == "move":
+            if abs(d["dx"]) + abs(d["dy"]) > 1.0:
+                self.move_comment(pno, d["xref"], d["dx"], d["dy"])
+        elif k == "rect":
+            d["p1"] = self.to_pt(e)
+            r = fitz.Rect(d["p0"].x(), d["p0"].y(), d["p1"].x(), d["p1"].y())
+            r.normalize()
+            r &= page.rect
+            pa, self.pending_anchor = self.pending_anchor, None
+            anchor = pa[1] if pa and pa[0] == pno else None
+            if r.width >= 15 and r.height >= 6:
+                if anchor is not None and r.contains(fitz.Point(anchor.x(), anchor.y())):
+                    anchor = None
+                self.start_comment(pno, r, anchor=anchor)
+            elif r.width < 3 and r.height < 3:          # a click
+                if anchor is None and self.on_text(pno, d["p0"]):   # point for an arrow
+                    self.pending_anchor = (pno, d["p0"], d["p0"])
+                    self.status("Now drag the rectangle for the comment "
+                                "(Esc or a click elsewhere cancels the arrow).")
+                elif anchor is None:
+                    self.status("Click on the text to point an arrow at it, or drag "
+                                "a rectangle for a simple comment.")
+        elif k == "hl":
+            if d["rects"]:
+                xref = write_highlight(page, d["rects"], HIGHLIGHT_COLORS[self.hl_color][1],
+                                       self.mark_style)
+                self.push_undo(pno, remove=[xref])
+        elif k == "tsel":
+            if d["rects"]:
+                self.text_sel = (pno, d["i"], d["j"], d["rects"])
+                QGuiApplication.clipboard().setText(self.selected_text(), QClipboard.Selection)
+                self.status("Selected. Ctrl+C copies; right-click for more.")
+        elif k == "ink":
+            pts = [(q.x(), q.y()) for q in d["pts"]]
+            if d["straight"]:
+                self.push_undo(pno, remove=[write_line(page, pts[0], (d["end"].x(), d["end"].y()),
+                                                       self.ink_rgb())])
+                self.status(self.HINTS[self.tool])
+            elif len(pts) >= 2 and max(_dist(d["pts"][0], q) for q in d["pts"]) * self.zoom > 3:
+                self.push_undo(pno, remove=[write_ink(page, [pts], self.ink_rgb())])
+        self.pages[pno].update()
+
+    def double_click(self, pno, e):
+        if not self.doc or e.button() != Qt.LeftButton:
+            return
+        pt = self.to_pt(e)
+        s = self.session
+        if s and self.in_session(pno, pt):              # select a word
+            c = self.nearest_caret(pt.x(), pt.y())
+            a, b = c, c
+            while a > 0 and not s.text[a - 1].isspace():
+                a -= 1
+            while b < len(s.text) and not s.text[b].isspace():
+                b += 1
+            s.anchor = a
+            self.move_cursor(b)
+            self.drag = None
+            return
+        if self.tool in ("view", "comment"):
+            xref = self.comment_at(pno, pt)
+            if xref:
+                self.edit_comment(pno, xref)
+
+    def context_menu(self, pno, pt, gpos):
+        page = self.doc[pno]
+        xref = annot_at(page, pt.x(), pt.y())
+        if not xref:
+            return
+        m = QMenu(self)
+        is_comment = self.doc.xref_get_key(xref, "MargoData")[0] == "string"
+        act_edit = m.addAction("Edit comment") if is_comment else None
+        act_del = m.addAction("Delete")
+        chosen = m.exec(gpos)
+        if chosen is None:
+            return
+        if chosen == act_edit:
+            self.edit_comment(pno, xref)
+        elif chosen == act_del:
+            self.delete_annot(pno, xref)
+
+    # ---------------------------------------------------- selected annotation
+    def select_annot(self, pno, xref):
+        self.clear_annot_sel()
+        if xref is None:
+            return
+        doc = self.doc
+        d = margo_data(doc, xref)
+        if d and d.get("lines") is not None and "rect" in d:
+            r = comment_box(d)
+            kind = "comment"
+        else:
+            page = doc[pno]
+            a = find_annot(page, xref)
+            if a is None:
+                return
+            r = fitz.Rect(a.rect)
+            kind = a.type[1].lower()
+            del a
+        self.sel_annot = (pno, xref, r, kind)
+        self.pages[pno].update()
+        if kind == "comment":
+            self.status("Comment selected: drag to move it, Del deletes it, "
+                        "Enter or double-click edits it, Esc deselects.")
+        else:
+            self.status("Annotation selected: Del deletes it, Esc deselects.")
+
+    def clear_annot_sel(self):
+        if self.sel_annot:
+            pno = self.sel_annot[0]
+            self.sel_annot = None
+            self.pages[pno].update()
+
+    def move_comment(self, pno, xref, dx, dy):
+        new = self.rewrite_comment(pno, xref, dx, dy)
+        if new:
+            self.select_annot(pno, new)
+
+    def rewrite_comment(self, pno, xref, dx=0.0, dy=0.0, text=None):
+        """Move a comment and/or give it new text; returns the new xref."""
+        page = self.doc[pno]
+        a = find_annot(page, xref)
+        snap = snapshot(self.doc, a) if a else None
+        del a
+        if not snap or snap["kind"] != "comment":
+            return None
+        d = snap["data"]
+        text = d["text"] if text is None else text
+        r = fitz.Rect(d["rect"]) + (dx, dy, dx, dy)
+        pr = page.rect                       # keep it on the page
+        r += (max(0, pr.x0 - r.x0) - max(0, r.x1 - pr.x1),
+              max(0, pr.y0 - r.y0) - max(0, r.y1 - pr.y1)) * 2
+        remove_annot(page, xref)
+        lay = FreeSpace(page, r).fit(text) if text.strip() else None
+        if lay is None:
+            nx = recreate(page, snap)
+            self.remap(xref, nx)
+            self.refresh(pno)
+            QApplication.beep()
+            self.status("Not enough white space for this comment." if text.strip()
+                        else "A comment cannot be empty (use Del to delete it).")
+            self.changed()
+            return None
+        new = write_comment(page, r, text, lay, d.get("color", COMMENT_COLOR),
+                            anchor=d.get("anchor"))
+        self.push_undo(pno, remove=[new], restore=[snap])
+        return new
+
+    def on_text(self, pno, pt, tol=2.0):
+        """Is pt on (or within tol pt of) a character of the page?"""
+        txt = self.page_text(pno)
+        i = txt.nearest(pt.x(), pt.y())
+        if i is None:
+            return False
+        r = fitz.Rect(*txt.arr[i].tolist())
+        dx = max(r.x0 - pt.x(), 0, pt.x() - r.x1)
+        dy = max(r.y0 - pt.y(), 0, pt.y() - r.y1)
+        return dx <= tol and dy <= tol
+
+    # ---------------------------------------------------- text selection
+    def clear_text_sel(self):
+        if self.text_sel:
+            pno = self.text_sel[0]
+            self.text_sel = None
+            self.pages[pno].update()
+
+    def selected_text(self):
+        pno, i, j, _ = self.text_sel
+        return self.page_text(pno).text(i, j)
+
+    def copy_selection(self):
+        if self.text_sel:
+            QGuiApplication.clipboard().setText(self.selected_text())
+            self.status("Copied.")
+
+    def selection_menu(self, gpos):
+        m = QMenu(self)
+        a_copy = m.addAction("Copy")
+        m.addSeparator()
+        acts = {m.addAction("%s (%s)" % (label, HIGHLIGHT_COLORS[self.colors[st]][0])): st
+                for st, label, _ in MARK_STYLES}
+        chosen = m.exec(gpos)
+        if chosen == a_copy:
+            self.copy_selection()
+        elif chosen in acts:
+            st = acts[chosen]
+            pno, _, _, rects = self.text_sel
+            xref = write_highlight(self.doc[pno], rects, HIGHLIGHT_COLORS[self.colors[st]][1], st)
+            self.clear_text_sel()
+            self.push_undo(pno, remove=[xref])
+
+    # ---------------------------------------------------- undo machinery
+    def push_undo(self, pno, remove=(), restore=()):
+        self.undo.append({"pno": pno, "remove": list(remove), "restore": list(restore)})
+        self.refresh(pno)
+        self.changed()
+
+    def remap(self, old, new):
+        for e in self.undo:
+            e["remove"] = [new if x == old else x for x in e["remove"]]
+
+    def undo_last(self):
+        if self.session:
+            self.cancel_comment()
+            self.status("Comment editing cancelled.")
+            return
+        if not self.undo:
+            self.status("Nothing to undo.")
+            return
+        self.clear_annot_sel()
+        e = self.undo.pop()
+        page = self.doc[e["pno"]]
+        for x in e["remove"]:
+            remove_annot(page, x)
+        for sn in e["restore"]:
+            nx = recreate(page, sn)
+            if nx:
+                self.remap(sn["xref"], nx)
+                sn["xref"] = nx
+        if len(self.undo) < self.saved_len:
+            self.saved_len = -1          # below the saved state: file differs now
+        self.refresh(e["pno"])
+        self.changed()
+
+    def delete_annot(self, pno, xref):
+        page = self.doc[pno]
+        a = find_annot(page, xref)
+        if not a:
+            return
+        snap = snapshot(self.doc, a)
+        if snap is None:
+            ans = QMessageBox.question(
+                self.win, "Delete annotation",
+                "This annotation was not made with Margo, so deleting it cannot be "
+                "undone. Delete it anyway?")
+            if ans != QMessageBox.Yes:
+                return
+            del a
+            remove_annot(page, xref)
+            self.saved_len = -1
+            self.refresh(pno)
+            self.changed()
+            return
+        del a
+        remove_annot(page, xref)
+        self.push_undo(pno, restore=[snap])
+        self.status("Deleted (Ctrl+Z to undo).")
+
+    # ---------------------------------------------------- comments
+    def start_comment(self, pno, rect, text="", orig=None, anchor=None):
+        self.session = CommentSession(pno, rect, FreeSpace(self.doc[pno], rect), text, orig,
+                                      anchor)
+        self.pages[pno].setFocus()
+        self.pages[pno].update()
+        if not self.session.layout or not self.session.layout.slots:
+            self.status("No white space found in that rectangle.")
+        else:
+            self.status("Type the comment. Enter = new paragraph, Esc = finish.")
+
+    def edit_comment(self, pno, xref):
+        self.clear_annot_sel()
+        page = self.doc[pno]
+        a = find_annot(page, xref)
+        snap = snapshot(self.doc, a) if a else None
+        if not snap or snap["kind"] != "comment":
+            self.status("Only comments made with Margo can be edited.")
+            return
+        del a
+        remove_annot(page, xref)                     # removed while editing
+        self.refresh(pno)
+        d = snap["data"]
+        anchor = QPointF(*d["anchor"]) if d.get("anchor") else None
+        self.start_comment(pno, fitz.Rect(d["rect"]), d["text"], snap, anchor)
+
+    def set_text(self, new, cur):
+        s = self.session
+        lay = s.space.fit(new)
+        if lay is None:
+            QApplication.beep()
+            self.status("No more room: the minimum font size has been reached.")
+            return False
+        s.text, s.layout, s.cur, s.anchor = new, lay, cur, None
+        s.carets = lay.carets(new)
+        self.status("Font size %.2f pt.  Enter = new paragraph, Esc = finish." % lay.fs)
+        self.pages[s.pno].update()
+        return True
+
+    def insert(self, t):
+        """Insert t at the cursor, replacing the selection if there is one."""
+        s = self.session
+        a, b = s.sel() or (s.cur, s.cur)
+        return self.set_text(s.text[:a] + t + s.text[b:], a + len(t))
+
+    def move_cursor(self, c):
+        s = self.session
+        s.cur = max(0, min(len(s.text), c))
+        self.pages[s.pno].update()
+
+    def nearest_caret(self, x, y, only=None):
+        """Index of the caret closest to (x, y); 'only' filters by baseline."""
+        s = self.session
+        best, bd = s.cur, None
+        for c, (cx, cb) in enumerate(s.carets):
+            if only is not None and not only(cb):
+                continue
+            d = (cx - x) ** 2 + 4 * (cb - y) ** 2
+            if bd is None or d < bd:
+                best, bd = c, d
+        return best
+
+    def key_press(self, e):
+        s = self.session
+        if not s:
+            sa = self.sel_annot
+            if sa and e.key() in (Qt.Key_Delete, Qt.Key_Backspace):
+                self.clear_annot_sel()
+                self.delete_annot(sa[0], sa[1])
+                return True
+            if sa and sa[3] == "comment" and e.key() in (Qt.Key_Return, Qt.Key_Enter):
+                self.clear_annot_sel()
+                self.edit_comment(sa[0], sa[1])
+                return True
+            if e.key() == Qt.Key_Escape and sa:
+                self.clear_annot_sel()
+                self.status(self.HINTS[self.tool])
+                return True
+            if e.key() == Qt.Key_Escape and (self.pending_anchor or self.text_sel):
+                if self.pending_anchor:
+                    self.pages[self.pending_anchor[0]].update()
+                self.pending_anchor = None
+                self.clear_text_sel()
+                self.status(self.HINTS[self.tool])
+                return True
+            if e.matches(QKeySequence.Copy) and self.text_sel:
+                self.copy_selection()
+                return True
+            return False
+        k, mods = e.key(), e.modifiers()
+        ctrl = bool(mods & Qt.ControlModifier)
+        shift = bool(mods & Qt.ShiftModifier)
+        cx, cb = s.carets[s.cur]
+        n = len(s.text)
+
+        def move(c):
+            if shift:
+                if s.anchor is None:
+                    s.anchor = s.cur
+            else:
+                s.anchor = None
+            self.move_cursor(c)
+
+        if k == Qt.Key_Escape or (k in (Qt.Key_Return, Qt.Key_Enter) and ctrl):
+            self.commit_comment()
+        elif k in (Qt.Key_Return, Qt.Key_Enter):
+            self.insert("\n")
+        elif k == Qt.Key_Backspace:
+            if s.sel():
+                self.insert("")
+            elif s.cur > 0:
+                self.set_text(s.text[:s.cur - 1] + s.text[s.cur:], s.cur - 1)
+        elif k == Qt.Key_Delete:
+            if s.sel():
+                self.insert("")
+            elif s.cur < n:
+                self.set_text(s.text[:s.cur] + s.text[s.cur + 1:], s.cur)
+        elif e.matches(QKeySequence.SelectAll):
+            s.anchor = 0
+            self.move_cursor(n)
+        elif e.matches(QKeySequence.Copy) or e.matches(QKeySequence.Cut):
+            sel = s.sel()
+            if sel:
+                QGuiApplication.clipboard().setText(s.text[sel[0]:sel[1]])
+                if e.matches(QKeySequence.Cut):
+                    self.insert("")
+        elif e.matches(QKeySequence.Paste):
+            t = QGuiApplication.clipboard().text().replace("\r\n", "\n").replace("\t", " ")
+            self.insert("".join(c if (c == "\n" or encodable(c)) else "?" for c in t))
+        elif k == Qt.Key_Left:
+            c = s.cur
+            if ctrl:                                  # previous word
+                while c > 0 and s.text[c - 1].isspace():
+                    c -= 1
+                while c > 0 and not s.text[c - 1].isspace():
+                    c -= 1
+            else:
+                c -= 1
+            move(c)
+        elif k == Qt.Key_Right:
+            c = s.cur
+            if ctrl:                                  # next word
+                while c < n and not s.text[c].isspace():
+                    c += 1
+                while c < n and s.text[c].isspace():
+                    c += 1
+            else:
+                c += 1
+            move(c)
+        elif k in (Qt.Key_Up, Qt.Key_Down):
+            if k == Qt.Key_Up:
+                cand = [b for _, b in s.carets if b < cb - 0.1]
+                t = max(cand) if cand else None
+            else:
+                cand = [b for _, b in s.carets if b > cb + 0.1]
+                t = min(cand) if cand else None
+            if t is not None:
+                move(self.nearest_caret(cx, t, lambda b: abs(b - t) < 0.1))
+        elif k == Qt.Key_Home:
+            c = s.cur
+            if ctrl:
+                c = 0
+            else:
+                while c > 0 and abs(s.carets[c - 1][1] - cb) < 0.1:
+                    c -= 1
+            move(c)
+        elif k == Qt.Key_End:
+            c = s.cur
+            if ctrl:
+                c = n
+            else:
+                while c < n and abs(s.carets[c + 1][1] - cb) < 0.1:
+                    c += 1
+            move(c)
+        elif e.text() and e.text().isprintable() and not ctrl:
+            if all(encodable(c) for c in e.text()):
+                self.insert(e.text())
+            else:
+                QApplication.beep()
+                self.status("That character is not supported yet.")
+        else:
+            return False
+        return True
+
+    def commit_comment(self):
+        s, self.session = self.session, None
+        if not s:
+            return
+        new = None
+        if s.text.strip() and s.layout is not None:
+            a = s.anchor_pt
+            new = write_comment(self.doc[s.pno], s.rect, s.text, s.layout,
+                                anchor=(a.x(), a.y()) if a is not None else None)
+        if s.orig is None:
+            if new:
+                self.push_undo(s.pno, remove=[new])
+        else:                                      # edited (or emptied = deleted)
+            self.push_undo(s.pno, remove=[new] if new else [], restore=[s.orig])
+        self.refresh(s.pno)
+        self.status(self.HINTS[self.tool])
+
+    def cancel_comment(self):
+        s, self.session = self.session, None
+        if not s:
+            return
+        if s.orig is not None:                     # put the original back
+            nx = recreate(self.doc[s.pno], s.orig)
+            if nx:
+                self.remap(s.orig["xref"], nx)
+        self.refresh(s.pno)
+
+    # ---------------------------------------------------- saving
+    def save(self):
+        self.commit_comment()
+        if not self.doc:
+            return
+        try:
+            if self.doc.can_save_incrementally():
+                self.doc.save(self.path, incremental=True,
+                              encryption=fitz.PDF_ENCRYPT_KEEP)
+            else:
+                tmp = self.path + ".margo-tmp"
+                self.doc.save(tmp, garbage=0, deflate=True)
+                os.replace(tmp, self.path)
+        except Exception as ex:
+            QMessageBox.critical(self.win, "Save failed", str(ex))
+            return
+        self.stamp, self.pending = self.file_stamp(), None
+        self.saved_len = len(self.undo)
+        self.changed()
+        self.status("Saved.")
+
+    def save_as(self):
+        self.commit_comment()
+        if not self.doc:
+            return
+        base, ext = os.path.splitext(self.path)
+        new, _ = QFileDialog.getSaveFileName(self.win, "Save as", base + "-annotated" + ext,
+                                             "PDF files (*.pdf)")
+        if not new:
+            return
+        if not new.lower().endswith(".pdf"):
+            new += ".pdf"
+        if os.path.abspath(new) == self.path:
+            self.save()
+            return
+        try:
+            self.doc.save(new, garbage=1, deflate=True)
+        except Exception as ex:
+            QMessageBox.critical(self.win, "Save failed", str(ex))
+            return
+        pos = self.cur_pos()
+        self.load(new)                     # continue working on the new file
+        self.restore_pos(pos)
+        self.status("Saved as %s" % new)
+
+
+ICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFD95A"/>
+      <stop offset="1" stop-color="#F4B728"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="40" fill="url(#bg)"/>
+  <rect x="8" y="8" width="240" height="240" rx="40" fill="none" stroke="#D9981A" stroke-width="4"/>
+  <g transform="translate(128 128) scale(0.88) translate(-128 -124)">
+  <!-- serif M: thin left stem, thick left diagonal, thin right diagonal, thick right stem -->
+  <path fill="#1E1A16" d="
+    M26 52 L84 52 L134 174 L180 52 L232 52 L232 60 L214 60 L214 204 L232 204 L232 212
+    L160 212 L160 204 L180 204 L180 80 L136 212 L128 212 L56 84 L56 204 L74 204 L74 212
+    L26 212 L26 204 L46 204 L46 60 L26 60 Z"/>
+  <!-- comment box sitting in the V of the M -->
+  <rect x="104" y="30" width="58" height="50" rx="6" fill="#FFFDF6" stroke="#C62828" stroke-width="4"/>
+  <g stroke="#C62828" stroke-width="5" stroke-linecap="round">
+    <line x1="114" y1="45" x2="152" y2="45"/>
+    <line x1="114" y1="56" x2="146" y2="56"/>
+    <line x1="114" y1="67" x2="150" y2="67"/>
+  </g>
+  <!-- leader: down, then left, arrowhead touching the thick stroke -->
+  <polyline points="134,80 134,112 116,112" fill="none" stroke="#C62828" stroke-width="4"
+            stroke-linejoin="round"/>
+  <polyline points="125,104 114,112 125,120" fill="none" stroke="#C62828" stroke-width="4"
+            stroke-linecap="round" stroke-linejoin="round"/>
+
+  </g>
+</svg>"""
+
+
+def app_icon():
+    from PySide6.QtSvg import QSvgRenderer
+    r = QSvgRenderer(QByteArray(ICON_SVG.encode()))
+    icon = QIcon()
+    for n in (16, 24, 32, 48, 64, 128, 256):
+        img = QImage(n, n, QImage.Format_ARGB32)
+        img.fill(Qt.transparent)
+        p = QPainter(img)
+        r.render(p)
+        p.end()
+        icon.addPixmap(QPixmap.fromImage(img))
+    return icon
+
+
+class Presentation(QWidget):
+    """Full-screen, one page at a time. Next: Right, Down, PgDn, Space, click.
+    Previous: Left, Up, PgUp, Backspace. Home/End: first/last. Esc: leave."""
+
+    def __init__(self, viewer, pno):
+        super().__init__()
+        self.viewer, self.doc, self.pno = viewer, viewer.doc, pno
+        self.setWindowTitle("Margo presentation")
+        self.setStyleSheet("background:black")
+        self.setMouseTracking(True)
+        self.img = None
+        self.geom = None
+        self.hide_timer = QTimer(self)
+        self.hide_timer.setSingleShot(True)
+        self.hide_timer.timeout.connect(lambda: self.setCursor(Qt.BlankCursor))
+        self.showFullScreen()
+        self.hide_timer.start(1500)
+
+    def render(self):
+        page = self.doc[self.pno]
+        r = page.rect
+        W, H = self.width(), self.height()
+        z = min(W / r.width, H / r.height)
+        dpr = self.devicePixelRatioF()
+        pix = page.get_pixmap(matrix=fitz.Matrix(z * dpr, z * dpr), alpha=False)
+        img = QImage(pix.samples, pix.width, pix.height, pix.stride,
+                     QImage.Format_RGB888).copy()
+        img.setDevicePixelRatio(dpr)
+        w, h = r.width * z, r.height * z
+        self.img, self.geom = img, ((W - w) / 2, (H - h) / 2, z)
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.fillRect(self.rect(), Qt.black)
+        if self.img is None or self.img_key != (self.pno, self.width(), self.height()):
+            self.render()
+            self.img_key = (self.pno, self.width(), self.height())
+        p.drawImage(QPointF(self.geom[0], self.geom[1]), self.img)
+        p.end()
+
+    img_key = None
+
+    def go(self, n):
+        n = max(0, min(self.doc.page_count - 1, n))
+        if n != self.pno:
+            self.pno = n
+            self.update()
+
+    def keyPressEvent(self, e):
+        k = e.key()
+        if k in (Qt.Key_Right, Qt.Key_Down, Qt.Key_PageDown, Qt.Key_Space, Qt.Key_N):
+            self.go(self.pno + 1)
+        elif k in (Qt.Key_Left, Qt.Key_Up, Qt.Key_PageUp, Qt.Key_Backspace, Qt.Key_P):
+            self.go(self.pno - 1)
+        elif k == Qt.Key_Home:
+            self.go(0)
+        elif k == Qt.Key_End:
+            self.go(self.doc.page_count - 1)
+        elif k in (Qt.Key_Escape, Qt.Key_Q, Qt.Key_F5):
+            self.close()
+
+    def link_at(self, pos):
+        if not self.geom:
+            return None
+        x0, y0, z = self.geom
+        pt = fitz.Point((pos.x() - x0) / z, (pos.y() - y0) / z)
+        for l in self.doc[self.pno].get_links():
+            if l["from"].contains(pt):
+                return l
+        return None
+
+    def mouseMoveEvent(self, e):
+        l = self.link_at(e.position())
+        self.setCursor(Qt.PointingHandCursor if l else Qt.ArrowCursor)
+        self.hide_timer.start(1500)
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.LeftButton:
+            l = self.link_at(e.position())
+            if l and l.get("kind") == fitz.LINK_URI:
+                QDesktopServices.openUrl(QUrl(l.get("uri", "")))
+            elif l and l.get("page", -1) is not None and l.get("page", -1) >= 0:
+                self.go(l["page"])
+            else:
+                self.go(self.pno + 1)
+        elif e.button() == Qt.RightButton:
+            self.go(self.pno - 1)
+
+    def wheelEvent(self, e):
+        self.go(self.pno + (1 if e.angleDelta().y() < 0 else -1))
+
+    def closeEvent(self, e):
+        self.viewer.go_to(self.pno)          # continue where the talk ended
+        self.viewer.presentation = None
+        self.viewer.win.activateWindow()
+        super().closeEvent(e)
+
+
+TOOL_HELP = {
+    "view": "Drag to move the page. Click a link to follow it (◀ / Alt+Left goes back).<br>"
+            "Click an annotation to select it: Del deletes it; a selected comment can be "
+            "dragged elsewhere. Double-click a comment to edit it.",
+    "select": "Drag over the text to select it, then Ctrl+C to copy.<br>"
+              "Right-click the selection to copy or highlight it.",
+    "comment": "<b>Simple comment:</b> drag a rectangle over white space and type.<br>"
+               "<b>Comment with arrow:</b> first click on a word (a red dot appears), then "
+               "drag the rectangle: the comment gets a box and an arrow to that word.<br>"
+               "The text fills only the white parts of the rectangle and shrinks when needed.<br>"
+               "Enter = new paragraph, Esc = finish.<br>"
+               "<b>Existing comments:</b> click to select, drag to move, Del to delete, "
+               "double-click or Enter to edit.",
+    "highlight": "Drag over the text, letter by letter, to mark it.<br>"
+                 "Styles (second toolbar row): highlight (H), underline (U), "
+                 "strike out (X), wavy underline (W).<br>Keys 1-6 choose the color.",
+    "draw": "Draw freely. Hold the mouse still for half a second to make the line straight.",
+}
+
+
+HIGHLIGHT_COLORS = [("yellow", (1.0, 0.85, 0.1)), ("green", (0.45, 0.9, 0.35)),
+                    ("blue", (0.45, 0.75, 1.0)), ("pink", (1.0, 0.55, 0.8)),
+                    ("orange", (1.0, 0.6, 0.2)), ("red", (0.85, 0.1, 0.1))]
+MARK_STYLES = [("highlight", "Highlight", "H"), ("underline", "Underline", "U"),
+               ("strikeout", "Strike out", "X"), ("squiggly", "Wavy underline", "W")]
+OPTION_HINTS = {
+    "view": "Drag to move · click links · click an annotation to select it (Del deletes)",
+    "select": "Drag over text, then Ctrl+C · right-click the selection for more",
+    "comment": "Drag a rectangle and type · click a word first for an arrow · "
+               "click a comment to select / move / delete it · right-click: Mark tool",
+    "highlight": "Right-click: back to Comment",
+    "draw": "Hold still for half a second to straighten the line · right-click: next color",
+}
+
+
+def _style_icon(style):
+    pm = QPixmap(22, 16)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing)
+    f = QFont()
+    f.setPixelSize(12)
+    f.setBold(True)
+    p.setFont(f)
+    if style == "highlight":
+        p.fillRect(QRectF(1, 2, 20, 12), QColor(255, 215, 30))
+    p.setPen(QColor(30, 30, 30))
+    p.drawText(QRectF(0, 0, 22, 15), Qt.AlignCenter, "ab")
+    pen = QPen(QColor(200, 20, 20), 1.4)
+    p.setPen(pen)
+    if style == "underline":
+        p.drawLine(QPointF(3, 14), QPointF(19, 14))
+    elif style == "strikeout":
+        p.drawLine(QPointF(3, 8.5), QPointF(19, 8.5))
+    elif style == "squiggly":
+        p.drawPolyline(QPolygonF([QPointF(3 + 2 * k, 14 + (1.3 if k % 2 else -1.3))
+                                  for k in range(9)]))
+    p.end()
+    return QIcon(pm)
+
+
+def _swatch(rgb):
+    pm = QPixmap(16, 16)
+    pm.fill(QColor.fromRgbF(*rgb))
+    return QIcon(pm)
+
+
+class MainWindow(QMainWindow):
+    def __init__(self, path=None):
+        super().__init__()
+        self.viewer = v = Viewer(self)
+        self.setCentralWidget(v)
+        tb = self.addToolBar("Tools")
+        tb.setMovable(False)
+
+        def action(label, keys, slot, bar=tb, tip=None):
+            a = QAction(label, self)
+            a.setToolTip("%s (%s)" % (tip or label, ", ".join(keys)))
+            a.setShortcuts([QKeySequence(k) for k in keys])
+            a.triggered.connect(slot)
+            if bar is not None:
+                bar.addAction(a)
+            else:
+                self.addAction(a)
+            return a
+
+        self.act_back = action("◀", ["Alt+Left"], v.go_back, tip="Back")
+        self.act_fwd = action("▶", ["Alt+Right"], v.go_forward, tip="Forward")
+        tb.addSeparator()
+        group = QActionGroup(self)
+        self.tool_actions = {}
+        for tool, key, label in (("view", "V", "View"), ("select", "S", "Select"),
+                                 ("comment", "C", "Comment"),
+                                 ("highlight", None, "Mark"), ("draw", "D", "Draw")):
+            a = QAction(label, self, checkable=True)
+            if key:
+                a.setShortcut(QKeySequence(key))
+                a.setToolTip("<b>%s (%s)</b><br>%s" % (label, key, TOOL_HELP[tool]))
+            else:
+                a.setToolTip("<b>%s</b><br>%s" % (label, TOOL_HELP[tool]))
+            a.triggered.connect(lambda _=False, t=tool: v.set_tool(t))
+            group.addAction(a)
+            tb.addAction(a)
+            self.tool_actions[tool] = a
+        self.tool_actions["view"].setChecked(True)
+        tb.addSeparator()
+        action("Open", ["Ctrl+O"], self.open_dialog)
+        action("Save", ["Ctrl+S"], v.save)
+        action("Save as…", ["Ctrl+Shift+S"], v.save_as)
+        action("Undo", ["Ctrl+Z"], v.undo_last)
+        self.act_zout = action("−", ["Ctrl+-"], lambda: v.zoom_step(-1), tip="Zoom out")
+        self.zoom_btn = QToolButton()
+        self.zoom_btn.setAutoRaise(True)
+        self.zoom_btn.setPopupMode(QToolButton.InstantPopup)
+        zm = QMenu(self.zoom_btn)
+        for pc in (50, 75, 100, 125, 150, 200, 300, 400):
+            zm.addAction("%d%%" % pc, lambda pc=pc: v.set_percent(pc))
+        zm.addSeparator()
+        zm.addAction("Fit width", v.fit_width)
+        self.zoom_btn.setMenu(zm)
+        tb.addWidget(self.zoom_btn)
+        self.act_zin = action("+", ["Ctrl++", "Ctrl+="], lambda: v.zoom_step(1), tip="Zoom in")
+        action("Fit", ["Ctrl+0"], v.fit_width, tip="Fit width")
+        tb.addSeparator()
+        self.act_facing = action("Facing", ["F"], lambda: v.set_facing(self.act_facing.isChecked()),
+                                 tip="Facing pages, side by side")
+        self.act_facing.setCheckable(True)
+        self.act_comments = action("Comments", ["F9"], lambda: self.toggle_comments(),
+                                   tip="List of all comments, with search")
+        self.act_comments.setCheckable(True)
+        action("Present", ["F5"], v.present,
+               tip="Presentation: full screen, one page at a time; "
+                   "arrows / space / click to move, Esc to leave")
+        self.counter = QToolButton()
+        self.counter.setAutoRaise(True)
+        self.counter.setToolTip("Go to page (Ctrl+G)")
+        self.counter.clicked.connect(v.go_to_page_dialog)
+        spacer = QWidget()
+        spacer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        tb.addWidget(spacer)
+        tb.addWidget(self.counter)
+        hb = QToolButton()
+        hb.setText("?")
+        hb.setAutoRaise(True)
+        hb.setToolTip("Help and About")
+        hb.setPopupMode(QToolButton.InstantPopup)
+        hm = QMenu(hb)
+        hm.addAction("Quick reference (F1)", self.show_help)
+        hm.addAction("About Margo", self.show_about)
+        hb.setMenu(hm)
+        tb.addWidget(hb)
+        action("Quick reference", ["F1"], self.show_help, bar=None)
+        action("Go to page", ["Ctrl+G"], v.go_to_page_dialog, bar=None)
+        action("Quit", ["Ctrl+Q"], self.close, bar=None)
+
+        # second row: options of the current tool
+        self.addToolBarBreak()
+        ob = self.addToolBar("Options")
+        ob.setMovable(False)
+        self.style_actions = {}
+        sgroup = QActionGroup(self)
+        for st, label, key in MARK_STYLES:
+            a = QAction(_style_icon(st), label, self, checkable=True)
+            a.setToolTip("%s (%s)" % (label, key))
+            # hidden toolbar actions lose their shortcuts, so keys live on the window
+            action(label, [key], lambda _=False, st=st: v.set_mark_style(st), bar=None)
+            a.triggered.connect(lambda _=False, st=st: v.set_mark_style(st))
+            sgroup.addAction(a)
+            ob.addAction(a)
+            self.style_actions[st] = a
+        self.style_sep = ob.addSeparator()
+        self.color_actions = []
+        cgroup = QActionGroup(self)
+        for i, (name, rgb) in enumerate(HIGHLIGHT_COLORS):
+            a = QAction(_swatch(rgb), "%s (%d)" % (name, i + 1), self, checkable=True)
+            action(name, [str(i + 1)], lambda _=False, i=i: v.set_hl_color(i), bar=None)
+            a.triggered.connect(lambda _=False, i=i: v.set_hl_color(i))
+            cgroup.addAction(a)
+            ob.addAction(a)
+            self.color_actions.append(a)
+        self.color_sep = ob.addSeparator()
+        self.option_hint = QLabel()
+        self.option_hint.setStyleSheet("color: palette(mid); padding-left: 6px")
+        ob.addWidget(self.option_hint)
+        self.sync_options()
+
+        self.build_comments_panel()
+        self.build_find_bar()
+        action("Find", ["Ctrl+F"], self.open_find, bar=None)
+        action("Find next", ["F3"], lambda: self.find_step(1), bar=None)
+        action("Find previous", ["Shift+F3"], lambda: self.find_step(-1), bar=None)
+        self.save_label = QLabel()
+        self.statusBar().addPermanentWidget(self.save_label)
+        self.resize(1000, 1150)
+        self.update_title()
+        self.update_nav()
+        if path:
+            QTimer.singleShot(0, lambda: self.open_path(path))
+
+    def update_title(self):
+        v = self.viewer
+        name = os.path.basename(v.path) if v.path else "Margo"
+        dirty = bool(v.path and v.dirty)
+        self.setWindowTitle("%s%s — Margo" % (name, " *" if dirty else ""))
+        if not v.path:
+            self.save_label.setText("")
+        elif dirty:
+            self.save_label.setText("<span style='color:#b04040'>● unsaved</span>")
+        else:
+            self.save_label.setText("<span style='color:#808080'>saved</span>")
+
+    # ---------------------------------------------------- help
+    def show_about(self):
+        import PySide6
+        try:
+            from PySide6.QtCore import qVersion
+            qt = qVersion()
+        except Exception:
+            qt = "?"
+        repo = ('<p><a href="%s">%s</a></p>' % (REPO_URL, REPO_URL)) if REPO_URL else ""
+        box = QMessageBox(self)
+        box.setWindowTitle("About Margo")
+        box.setIconPixmap(app_icon().pixmap(96, 96))
+        box.setTextFormat(Qt.RichText)
+        box.setText(
+            "<h3>Margo %s</h3>"
+            "<p>A PDF reader and annotator made for people who read, annotate and "
+            "comment scientific papers: comments that flow into the white space of "
+            "the page, with arrows to the text they refer to; highlights, underlining "
+            "and strike-outs letter by letter; drawing; a searchable list of comments; "
+            "automatic reload of PDFs produced by LaTeX.</p>"
+            "<p>Annotations are saved as standard PDF annotations, so they can be read "
+            "by Okular, Evince, Acrobat and other readers.</p>"
+            "<p><b>Built on</b>: Python %s · Qt %s via PySide6 %s (LGPL) · "
+            "MuPDF via PyMuPDF %s (AGPL, Artifex) · NumPy %s (BSD).</p>"
+            "<p>Margo is <b>free software</b>, released under the GNU Affero General "
+            "Public License, version 3 or later, and comes with no warranty.</p>"
+            "<p>Vibe-coded by <b>Roberto Zamparelli</b> with <b>Claude Opus 5.5</b> "
+            "(Anthropic), 2026.</p>%s"
+            % (VERSION, sys.version.split()[0], qt, PySide6.__version__,
+               getattr(fitz, "VersionBind", getattr(fitz, "__version__", "?")),
+               np.__version__, repo))
+        box.exec()
+
+    def show_help(self):
+        box = QMessageBox(self)
+        box.setWindowTitle("Margo — quick reference")
+        box.setText("Margo %s — quick reference" % VERSION)
+        box.setInformativeText("<pre style='font-size:9pt'>%s</pre>"
+                               % (__doc__.strip().split("\n", 2)[-1]
+                                  .replace("&", "&amp;").replace("<", "&lt;")))
+        box.exec()
+
+    # ---------------------------------------------------- find bar
+    def build_find_bar(self):
+        fb = QToolBar("Find", self)
+        fb.setMovable(False)
+        self.addToolBar(Qt.BottomToolBarArea, fb)
+        fb.addWidget(QLabel(" Find: "))
+        self.f_edit = QLineEdit()
+        self.f_edit.setPlaceholderText("text to search (Enter = next, Shift+Enter = previous)")
+        self.f_edit.setClearButtonEnabled(True)
+        self.f_edit.setMaximumWidth(360)
+        self.f_edit.returnPressed.connect(lambda: self.find_step(1))
+        self.f_edit.installEventFilter(self)
+        fb.addWidget(self.f_edit)
+        self.f_case = QAction("Aa", self, checkable=True)
+        self.f_case.setToolTip("Match case")
+        self.f_word = QAction("“w”", self, checkable=True)
+        self.f_word.setToolTip("Whole words only")
+        for opt in (self.f_case, self.f_word):
+            opt.toggled.connect(lambda _=False: self.find_refresh())
+            fb.addAction(opt)
+        a = fb.addAction("▲", lambda: self.find_step(-1))
+        a.setToolTip("Previous match (Shift+Enter, Shift+F3)")
+        a = fb.addAction("▼", lambda: self.find_step(1))
+        a.setToolTip("Next match (Enter, F3)")
+        self.f_count = QLabel("")
+        self.f_count.setStyleSheet("color: palette(mid); padding: 0 8px")
+        self.f_count.setMinimumWidth(110)
+        fb.addWidget(self.f_count)
+        spacer = QWidget()
+        spacer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        fb.addWidget(spacer)
+        a = fb.addAction("✕", self.close_find)
+        a.setToolTip("Close (Esc)")
+        fb.hide()
+        self.find_bar = fb
+
+    def eventFilter(self, obj, e):
+        if obj is getattr(self, "f_edit", None) and e.type() == QEvent.KeyPress:
+            if e.key() in (Qt.Key_Return, Qt.Key_Enter) and e.modifiers() & Qt.ShiftModifier:
+                self.find_step(-1)
+                return True
+            if e.key() == Qt.Key_Escape:
+                self.close_find()
+                return True
+        return super().eventFilter(obj, e)
+
+    def open_find(self):
+        v = self.viewer
+        if v.text_sel:                        # search for the selected text
+            self.f_edit.setText(v.selected_text().split("\n")[0][:80])
+        self.find_bar.show()
+        self.f_edit.setFocus()
+        self.f_edit.selectAll()
+
+    def find_step(self, direction):
+        if not self.find_bar.isVisible():
+            self.open_find()
+            if not self.f_edit.text().strip():
+                return
+        q = self.f_edit.text()
+        if not q.strip():
+            self.viewer.clear_find()
+            self.f_count.setText("")
+            return
+        n, total = self.viewer.find(q, direction, self.f_case.isChecked(),
+                                    self.f_word.isChecked())
+        self.f_count.setText("%d of %d" % (n, total) if total else "not found")
+        if not total:
+            QApplication.beep()
+
+    def find_refresh(self):
+        """Options changed: search again from here."""
+        if self.f_edit.text().strip():
+            self.find_step(1)
+
+    def close_find(self):
+        self.find_bar.hide()
+        self.viewer.clear_find()
+        self.f_count.setText("")
+        if self.viewer.pages:
+            self.viewer.pages[self.viewer.current_page()].setFocus()
+
+    # ---------------------------------------------------- comments panel
+    def build_comments_panel(self):
+        dock = QDockWidget("Comments", self)
+        dock.setObjectName("comments")
+        dock.setAllowedAreas(Qt.LeftDockWidgetArea | Qt.RightDockWidgetArea)
+        box = QWidget()
+        lay = QVBoxLayout(box)
+        lay.setContentsMargins(4, 4, 4, 4)
+        self.c_search = QLineEdit()
+        self.c_search.setPlaceholderText("Search in comments…")
+        self.c_search.setClearButtonEnabled(True)
+        self.c_search.textChanged.connect(self.filter_comments)
+        self.c_list = QListWidget()
+        self.c_list.setWordWrap(True)
+        self.c_list.setToolTip("Click: edit the text below · Double-click: go to the comment")
+        self.c_list.currentItemChanged.connect(self.comment_picked)
+        self.c_list.itemDoubleClicked.connect(self.comment_goto)
+        self.c_info = QLabel("Click a comment to edit it; double-click to see it in the text.")
+        self.c_info.setWordWrap(True)
+        self.c_edit = QPlainTextEdit()
+        self.c_edit.setMaximumHeight(140)
+        self.c_edit.setEnabled(False)
+        self.c_apply = QPushButton("Apply (Ctrl+Enter)")
+        self.c_apply.setEnabled(False)
+        self.c_apply.clicked.connect(self.comment_apply)
+        sc = QShortcut(QKeySequence("Ctrl+Return"), self.c_edit)
+        sc.activated.connect(self.comment_apply)
+        for wdg in (self.c_search, self.c_list, self.c_info, self.c_edit, self.c_apply):
+            lay.addWidget(wdg)
+        lay.setStretch(1, 1)
+        dock.setWidget(box)
+        dock.visibilityChanged.connect(self._dock_visible)
+        self.addDockWidget(Qt.RightDockWidgetArea, dock)
+        dock.hide()
+        self.c_dock = dock
+
+    def toggle_comments(self):
+        self.c_dock.setVisible(not self.c_dock.isVisible())
+        if self.c_dock.isVisible():
+            self.c_search.setFocus()
+
+    def _dock_visible(self, vis):
+        self.act_comments.setChecked(vis)
+        if vis:
+            self.refresh_comments()
+
+    def refresh_comments(self, keep=None):
+        if not hasattr(self, "c_list") or not self.c_dock.isVisible():
+            return
+        cur = self.c_list.currentItem()
+        keep = keep or (cur.data(Qt.UserRole)[1] if cur else None)
+        self.c_list.blockSignals(True)
+        self.c_list.clear()
+        select = None
+        for pno, xref, text, rect, editable in self.viewer.all_comments():
+            one = " ".join(text.split())
+            it = QListWidgetItem("p. %d   %s" % (pno + 1, one if len(one) < 160 else one[:157] + "…"))
+            it.setData(Qt.UserRole, (pno, xref, tuple(rect), editable, text))
+            if not editable:
+                it.setForeground(QColor(120, 120, 120))
+                it.setToolTip("Annotation made by another program (read only)")
+            self.c_list.addItem(it)
+            if xref == keep:
+                select = it
+        self.c_list.blockSignals(False)
+        self.filter_comments()
+        if select is not None:
+            self.c_list.setCurrentItem(select)
+        else:
+            self.comment_picked(None)
+
+    def filter_comments(self):
+        q = self.c_search.text().strip().lower()
+        for i in range(self.c_list.count()):
+            it = self.c_list.item(i)
+            it.setHidden(bool(q) and q not in it.data(Qt.UserRole)[4].lower())
+
+    def comment_picked(self, item, _prev=None):
+        if item is None:
+            self.c_edit.setPlainText("")
+            self.c_edit.setEnabled(False)
+            self.c_apply.setEnabled(False)
+            self.c_info.setText("Click a comment to edit it; double-click to see it in the text.")
+            return
+        pno, xref, rect, editable, text = item.data(Qt.UserRole)
+        self.c_edit.setPlainText(text)
+        self.c_edit.setEnabled(editable)
+        self.c_apply.setEnabled(editable)
+        self.c_info.setText("Comment on page %d%s" % (
+            pno + 1, "" if editable else " (made by another program: read only)"))
+
+    def comment_goto(self, item):
+        pno, xref, rect, _, _ = item.data(Qt.UserRole)
+        self.viewer.show_comment(pno, xref, fitz.Rect(rect))
+
+    def comment_apply(self):
+        it = self.c_list.currentItem()
+        if not it or not self.c_apply.isEnabled():
+            return
+        pno, xref, rect, editable, text = it.data(Qt.UserRole)
+        new_text = self.c_edit.toPlainText()
+        if new_text == text:
+            return
+        bad = [c for c in new_text if c != "\n" and not encodable(c)]
+        if bad:
+            QMessageBox.information(self, "Comment", "These characters are not supported yet: "
+                                    + " ".join(sorted(set(bad))))
+            return
+        self.viewer.commit_comment()
+        new = self.viewer.rewrite_comment(pno, xref, text=new_text)
+        if new:
+            self.viewer.status("Comment updated.")
+            self.refresh_comments(keep=new)
+
+    def sync_options(self):
+        """Show the second toolbar row's options for the current tool."""
+        v = self.viewer
+        t = v.tool
+        for st, a in self.style_actions.items():
+            a.setVisible(t == "highlight")
+            a.setChecked(st == v.mark_style)
+        self.style_sep.setVisible(t == "highlight")
+        ctx = v.color_context()
+        for i, a in enumerate(self.color_actions):
+            a.setVisible(t in ("highlight", "draw"))
+            a.setChecked(i == v.colors[ctx])
+        self.color_sep.setVisible(t in ("highlight", "draw"))
+        self.option_hint.setText(OPTION_HINTS.get(t, ""))
+
+    def update_zoom(self):
+        if not hasattr(self, "zoom_btn"):
+            return
+        pc = self.viewer.percent()
+        self.zoom_btn.setText("%d%%" % round(pc))
+        self.zoom_btn.setToolTip("Zoom: %d%% of the printed size — click for presets" % round(pc))
+        self.act_zin.setToolTip("Zoom in (Ctrl++, Ctrl+wheel) — now %d%%" % round(pc))
+        self.act_zout.setToolTip("Zoom out (Ctrl+-, Ctrl+wheel) — now %d%%" % round(pc))
+        self.statusBar().showMessage("Zoom %d%%" % round(pc), 1500)
+
+    def update_counter(self):
+        v = self.viewer
+        if not hasattr(self, "counter"):
+            return
+        if v.doc:
+            self.counter.setText("%d / %d" % (v.current_page() + 1, len(v.pages)))
+        else:
+            self.counter.setText("")
+
+    def update_nav(self):
+        self.act_back.setEnabled(bool(self.viewer.back))
+        self.act_fwd.setEnabled(bool(self.viewer.fwd))
+
+    def open_path(self, path):
+        if not self.maybe_save():
+            return
+        try:
+            self.viewer.load(path)
+        except Exception as ex:
+            QMessageBox.critical(self, "Cannot open", "%s\n\n%s" % (path, ex))
+        self.update_nav()
+
+    def open_dialog(self):
+        start = os.path.dirname(self.viewer.path) if self.viewer.path else os.getcwd()
+        path, _ = QFileDialog.getOpenFileName(self, "Open PDF", start, "PDF files (*.pdf)")
+        if path:
+            self.open_path(path)
+
+    def maybe_save(self):
+        v = self.viewer
+        if v.session and v.session.text:
+            v.commit_comment()
+        if not v.doc or not v.dirty:
+            return True
+        ans = QMessageBox.question(
+            self, "Unsaved annotations", "Save your annotations into the PDF?",
+            QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel)
+        if ans == QMessageBox.Save:
+            v.save()
+            return not v.dirty
+        return ans == QMessageBox.Discard
+
+    def keyPressEvent(self, e):
+        if e.matches(QKeySequence.Copy) and self.viewer.text_sel:
+            self.viewer.copy_selection()
+        elif e.key() in (Qt.Key_Escape, Qt.Key_Delete, Qt.Key_Backspace,
+                         Qt.Key_Return, Qt.Key_Enter):
+            self.viewer.key_press(e)
+        else:
+            super().keyPressEvent(e)
+
+    def closeEvent(self, e):
+        if self.maybe_save():
+            e.accept()
+        else:
+            e.ignore()
+
+
+def main():
+    if len(sys.argv) == 3 and sys.argv[1] == "--write-icon":    # used by install.sh
+        with open(sys.argv[2], "w") as f:
+            f.write(ICON_SVG)
+        return
+    app = QApplication(sys.argv)
+    app.setApplicationName("Margo")
+    app.setDesktopFileName("margo")
+    app.setWindowIcon(app_icon())
+    path = sys.argv[1] if len(sys.argv) > 1 else None
+    win = MainWindow(path)
+    win.show()
+    if not path:
+        QTimer.singleShot(0, win.open_dialog)
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()

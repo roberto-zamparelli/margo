@@ -1,0 +1,121 @@
+<p align="center"><img src="assets/margo.svg" width="96" alt="Margo icon"></p>
+
+# Margo
+
+**A PDF reader and annotator for people who read, annotate and comment scientific papers.**
+
+Margo writes your comments *into the white space of the page*: you draw a rectangle over
+a margin or a gap, and the text flows only into the white parts, column by column,
+shrinking the font when it needs more room. A comment can carry a thin arrow to the
+exact word it refers to, routed through the gaps between text lines. Everything is
+saved as **standard PDF annotations**, so the result can be read in Okular, Evince,
+Acrobat and other PDF readers.
+
+![Margo screenshot](assets/screenshot.png)
+
+## Features
+
+- **Shaped comments** that use only the white space inside the rectangle you draw and
+  avoid text, figures and colored areas; the font shrinks automatically, down to a
+  minimum size.
+- **Anchored comments**: click a word first, then draw the comment. The comment gets a
+  light box and an arrow that runs horizontally and vertically between the lines.
+- Full **editing** of comments: cursor, selection, cut/copy/paste; click a comment to
+  select it, drag it elsewhere (the text re-flows and the arrow is re-routed), press Del
+  to delete it, double-click to edit it.
+- **Mark** tool, letter by letter, following text lines and columns: highlight,
+  underline, strike out, red wavy underline, in six colors.
+- **Freehand drawing**; hold the mouse still for half a second to make the line straight.
+- **Comments panel** (F9): all comments of the document, searchable; edit a comment
+  from the list or jump to it.
+- **Text search** (Ctrl+F) with match case and whole words; finds phrases and
+  hyphenated words across line breaks.
+- **Text selection and copy**, with line breaks and hyphenation undone.
+- **Links**: citations, cross-references and URLs; **back/forward** history.
+- **Automatic reload** when the PDF changes on disk — handy while writing LaTeX.
+- **Facing pages**, **presentation mode** (F5), zoom with percentage, page counter.
+- Unlimited **undo** (Ctrl+Z).
+
+## Installation (Linux)
+
+Margo needs Python 3.10 or later. On Debian, Ubuntu, Kubuntu and similar systems:
+
+```bash
+sudo apt install python3-venv git
+git clone <this repository's URL> margo
+cd margo
+bash install.sh
+```
+
+The installer works for the current user only (no root needed): it creates a private
+Python environment in `~/.local/share/margo` with PyMuPDF, PySide6 and NumPy, adds a
+`margo` command and a menu entry with its icon, and registers Margo for PDF files
+(right-click a PDF in your file manager › *Open with* › *Margo*).
+
+Run it with:
+
+```bash
+margo paper.pdf
+```
+
+To update, pull the new version (`git pull`) and run `bash install.sh` again.
+To remove it: `bash uninstall.sh` (your PDF files are not touched).
+
+### Running without installing (any system)
+
+```bash
+python3 -m pip install -r requirements.txt
+python3 margo.py paper.pdf
+```
+
+This should also work on Windows and macOS, where it has not been tested yet.
+
+## Quick reference
+
+| Key | Action |
+|---|---|
+| V / S / C / D | View, Select, Comment, Draw tools |
+| H / U / X / W | Mark tool: highlight, underline, strike out, wavy underline |
+| 1–6 | Color for marks and drawing |
+| Right-click on empty space | Comment ↔ Mark; in Draw: next color |
+| Del | Delete the selected annotation |
+| Ctrl+Z | Undo |
+| Ctrl+F, F3, Shift+F3 | Find, next, previous |
+| F9 | Comments panel |
+| Alt+← / Alt+→ | Back / forward |
+| Ctrl+G | Go to page |
+| Ctrl+wheel, Ctrl++ / Ctrl+-, Ctrl+0 | Zoom, fit width |
+| F | Facing pages |
+| F5 | Presentation mode (Esc leaves) |
+| Ctrl+S, Ctrl+Shift+S | Save into the PDF, save as |
+| F1 | Quick reference inside the program |
+
+## How annotations are stored
+
+Comments are PDF *FreeText* annotations whose appearance is drawn by Margo; their plain
+text is also stored in the standard *Contents* field, so every reader shows it in its
+list of comments. Arrows are *PolyLine* annotations; highlights, underlines, strike-outs
+and wavy lines are the standard text-markup annotations. Margo keeps a small private
+record (`/MargoData`) in each of its annotations, which other readers ignore and which
+lets Margo edit and move them later.
+
+Annotations made with other programs are displayed and can be deleted, but not edited.
+Note that Okular keeps annotations in its own storage until you save them into the PDF.
+
+## Known limitations
+
+- Comments use the standard Helvetica font, which covers Western European languages;
+  other scripts are not supported yet.
+- Text search and selection need a PDF with a text layer (not plain scans).
+- Editing a Margo comment in another program may replace its shaped layout with a
+  plain rectangle.
+
+## License and credits
+
+Margo is free software, released under the **GNU Affero General Public License,
+version 3 or later** (see `LICENSE`). It is built on
+[PyMuPDF](https://pymupdf.readthedocs.io/) / MuPDF by Artifex (AGPL),
+[Qt](https://www.qt.io/) via [PySide6](https://doc.qt.io/qtforpython-6/) (LGPL) and
+[NumPy](https://numpy.org/) (BSD).
+
+Vibe-coded by **Roberto Zamparelli** with **Claude Opus 5.5** (Anthropic), 2026.
