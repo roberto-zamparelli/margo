@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFD95A"/>
+      <stop offset="1" stop-color="#F4B728"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="40" fill="url(#bg)"/>
+  <rect x="8" y="8" width="240" height="240" rx="40" fill="none" stroke="#D9981A" stroke-width="4"/>
+  <g transform="translate(128 128) scale(0.88) translate(-128 -124)">
+  <!-- serif M: thin left stem, thick left diagonal, thin right diagonal, thick right stem -->
+  <path fill="#1E1A16" d="
+    M26 52 L84 52 L134 174 L180 52 L232 52 L232 60 L214 60 L214 204 L232 204 L232 212
+    L160 212 L160 204 L180 204 L180 80 L136 212 L128 212 L56 84 L56 204 L74 204 L74 212
+    L26 212 L26 204 L46 204 L46 60 L26 60 Z"/>
+  <!-- comment box sitting in the V of the M -->
+  <rect x="104" y="30" width="58" height="50" rx="6" fill="#FFFDF6" stroke="#C62828" stroke-width="4"/>
+  <g stroke="#C62828" stroke-width="5" stroke-linecap="round">
+    <line x1="114" y1="45" x2="152" y2="45"/>
+    <line x1="114" y1="56" x2="146" y2="56"/>
+    <line x1="114" y1="67" x2="150" y2="67"/>
+  </g>
+  <!-- leader: down, then left, arrowhead touching the thick stroke -->
+  <polyline points="134,80 134,112 116,112" fill="none" stroke="#C62828" stroke-width="4"
+            stroke-linejoin="round"/>
+  <polyline points="125,104 114,112 125,120" fill="none" stroke="#C62828" stroke-width="4"
+            stroke-linecap="round" stroke-linejoin="round"/>
+
+  </g>
+</svg>
