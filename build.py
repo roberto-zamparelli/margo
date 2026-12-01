@@ -47,7 +47,23 @@ def version():
         return re.search(r'^VERSION = "([^"]+)"', f.read(), re.M).group(1)
 
 
+def stamp_release_version():
+    """When GitHub builds for a release tagged e.g. v0.12, use 0.12 as the
+    version (zip names and About window), whatever margo.py says."""
+    tag = os.environ.get("GITHUB_REF_NAME", "")
+    if os.environ.get("GITHUB_REF_TYPE") != "tag" or not re.match(r"^v\d", tag):
+        return
+    path = os.path.join(HERE, "margo.py")
+    with open(path, encoding="utf-8") as f:
+        src = f.read()
+    src = re.sub(r'^VERSION = "[^"]*"', 'VERSION = "%s"' % tag[1:], src, count=1, flags=re.M)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(src)
+    print("Version taken from the release tag:", tag[1:])
+
+
 def main():
+    stamp_release_version()
     py = sys.executable
     run(py, "-m", "pip", "install", "--upgrade", "pip")
     run(py, "-m", "pip", "install", "--upgrade", "pyinstaller", "pillow",

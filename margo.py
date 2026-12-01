@@ -49,7 +49,7 @@ FILES
 import sys
 import os
 
-VERSION = "0.11"
+VERSION = "0.12"
 REPO_URL = "https://github.com/roberto-zamparelli/margo"
 import json
 import math
