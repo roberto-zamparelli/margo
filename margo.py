@@ -1253,20 +1253,41 @@ class Viewer(QScrollArea):
             super().keyPressEvent(e)
 
     def page_step(self, direction):
-        """Page Down / Page Up that stop at the top edge of each page: move by
-        one window height, but snap to a page top if one comes up on the way."""
-        if not self.pages:
+        """Page Down / Page Up, aligned to the pages: a page (or row of facing
+        pages) taller than the window is shown in steps that end with its
+        bottom edge at the bottom of the window; the next step starts at the
+        top of the following page. Two half pages are never shown together."""
+        if not self.rows:
             return
         vb = self.verticalScrollBar()
         y, H = vb.value(), self.viewport().height()
-        tops = sorted({self.page_top(w) for w in self.pages})
-        tops = [max(0, t) for t in tops]
+        ov = 30                                            # overlap between steps
+        rows = []
+        for row in self.rows:
+            top = self.page_top(row[0])
+            rows.append((top, top + max(w.height() for w in row)))
+        # the row at the top of the window
+        i = 0
+        for k, (top, _) in enumerate(rows):
+            if top <= y + 2:
+                i = k
+        top, bottom = rows[i]
         if direction > 0:
-            nxt = [t for t in tops if y + 2 < t <= y + H]
-            target = nxt[0] if nxt else y + H - 30
+            if y < top - 2:                                # in the gap above a page
+                target = top
+            elif bottom - (y + H) > 2:                     # the page continues below
+                rest = bottom - (y + H)
+                target = bottom - H if rest <= H - ov else y + H - ov
+            else:                                          # page end visible: next page
+                target = rows[i + 1][0] if i + 1 < len(rows) else bottom - H + self.MARGIN
         else:
-            prv = [t for t in tops if y - H <= t < y - 2]
-            target = prv[-1] if prv else y - H + 30
+            if y > top + 2:                                # inside the page: go up in it
+                target = top if y - top <= H - ov else y - H + ov
+            elif i > 0:                                    # at a page top: previous page
+                ptop, pbottom = rows[i - 1]
+                target = ptop if pbottom - ptop <= H else pbottom - H
+            else:
+                target = 0
         vb.setValue(int(max(0, target)))
 
     def wheelEvent(self, e):
