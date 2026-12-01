@@ -82,6 +82,20 @@ margo paper.pdf
 To update, pull the new version (`git pull`) and run `bash install.sh` again.
 To remove it: `bash uninstall.sh` (your PDF files are not touched).
 
+### Command line
+
+```
+margo [-p N] [-z PERCENT] [-f] [--find TEXT] [--present] [file.pdf]
+
+  -p, --page N        open at page N
+  -z, --zoom PERCENT  zoom in percent of the printed size (default: fit width)
+  -f, --facing        show facing pages
+  --find TEXT         search for TEXT and go to the first match
+  --present           start in presentation mode
+  -v, --version       show the version
+  -h, --help          show this help
+```
+
 ### Running without installing (any system)
 
 ```bash

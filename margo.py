@@ -49,7 +49,7 @@ FILES
 import sys
 import os
 
-VERSION = "0.12"
+VERSION = "0.13"
 REPO_URL = "https://github.com/roberto-zamparelli/margo"
 import json
 import math
@@ -2962,6 +2962,29 @@ class MainWindow(QMainWindow):
         except Exception as ex:
             QMessageBox.critical(self, "Cannot open", "%s\n\n%s" % (path, ex))
         self.update_nav()
+        opts, self.startup = getattr(self, "startup", None), None
+        if opts is not None and self.viewer.doc:
+            QTimer.singleShot(150, lambda: self.apply_startup(opts))   # after fit width
+
+    def apply_startup(self, opts):
+        """Command line options: facing pages, zoom, page, search, presentation."""
+        v = self.viewer
+        if opts.facing:
+            self.act_facing.setChecked(True)
+            v.set_facing(True)
+        if opts.zoom:
+            v.set_percent(max(10, min(800, opts.zoom)))
+        if opts.page:
+            n = max(1, min(len(v.pages), opts.page))
+            v.go_to(n - 1)
+            v.back.clear()                    # nothing to go back to yet
+            self.update_nav()
+        if opts.find:
+            self.find_bar.show()
+            self.f_edit.setText(opts.find)
+            self.find_step(1)
+        if opts.present:
+            QTimer.singleShot(100, v.present)
 
     def open_dialog(self):
         start = os.path.dirname(self.viewer.path) if self.viewer.path else os.getcwd()
@@ -3055,6 +3078,51 @@ def use_desktop_dialogs():
     os.environ["QT_QPA_PLATFORMTHEME"] = "xdgdesktopportal"
 
 
+def parse_args(argv):
+    """Command line options. Unknown options (e.g. Qt's own) are left for Qt."""
+    import argparse
+    p = argparse.ArgumentParser(
+        prog="margo", add_help=False,
+        description="Margo %s - a PDF reader and annotator for scientific papers." % VERSION,
+        epilog="Examples:\n"
+               "  margo paper.pdf\n"
+               "  margo -p 12 paper.pdf          open at page 12\n"
+               "  margo -z 150 -f paper.pdf      150% zoom, facing pages\n"
+               "  margo --find \"copula\" paper.pdf\n"
+               "  margo --present slides.pdf     presentation mode\n\n"
+               "Inside the program, F1 shows all the keys.",
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("file", nargs="?", help="the PDF file to open")
+    p.add_argument("-h", "--help", action="store_true", help="show this help and exit")
+    p.add_argument("-v", "--version", action="store_true", help="show the version and exit")
+    p.add_argument("-p", "--page", type=int, metavar="N", help="open at page N")
+    p.add_argument("-z", "--zoom", type=int, metavar="PERCENT",
+                   help="zoom in percent of the printed size (default: fit width)")
+    p.add_argument("-f", "--facing", action="store_true", help="show facing pages")
+    p.add_argument("--find", metavar="TEXT", help="search for TEXT and go to the first match")
+    p.add_argument("--present", action="store_true",
+                   help="start in presentation mode (Esc leaves it)")
+    args, unknown = p.parse_known_args([a for a in argv if not a.startswith("-psn_")])
+    return p, args, unknown
+
+
+def _tell(text, error=False):
+    """Print, or show a window when there is no console (Windows/macOS app)."""
+    stream = sys.stderr if error else sys.stdout
+    if stream is not None and getattr(stream, "isatty", lambda: True)() is not None:
+        try:
+            print(text, file=stream)
+            return
+        except Exception:
+            pass
+    app = QApplication.instance() or QApplication(sys.argv[:1])
+    box = QMessageBox(QMessageBox.Warning if error else QMessageBox.Information,
+                      "Margo", "")
+    box.setText("<pre>%s</pre>" % text.replace("&", "&amp;").replace("<", "&lt;"))
+    box.exec()
+    del app
+
+
 def main():
     if len(sys.argv) == 3 and sys.argv[1] == "--write-icon":    # used by install.sh
         with open(sys.argv[2], "w") as f:
@@ -3063,14 +3131,29 @@ def main():
     if len(sys.argv) == 2 and sys.argv[1] == "--selftest":
         selftest()
         return
+    parser, opts, unknown = parse_args(sys.argv[1:])
+    if opts.help:
+        _tell(parser.format_help())
+        return
+    if opts.version:
+        _tell("Margo %s" % VERSION)
+        return
+    bad = [u for u in unknown if not u.startswith("-")]
+    if bad:
+        _tell("margo: only one file can be opened at a time (got also: %s)"
+              % " ".join(bad), error=True)
+        return
+    if opts.file and not os.path.exists(opts.file):
+        _tell("margo: file not found: %s" % opts.file, error=True)
+        return
     use_desktop_dialogs()
-    app = MargoApp(sys.argv)
+    app = MargoApp(sys.argv[:1] + unknown)
     app.setApplicationName("Margo")
     app.setDesktopFileName("margo")
     app.setWindowIcon(app_icon())
-    args = [a for a in sys.argv[1:] if not a.startswith("-psn_")]   # old macOS launcher arg
-    path = args[0] if args else app.pending
+    path = opts.file or app.pending
     win = MainWindow(path)
+    win.startup = opts
     app.win = win
     win.show()
 
