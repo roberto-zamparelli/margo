@@ -1167,13 +1167,43 @@ class Viewer(QScrollArea):
         go()
         QTimer.singleShot(0, go)
 
-    def set_zoom(self, z):
+    def set_zoom(self, z, anchor=None):
+        """Change the zoom keeping the same spot of the page under 'anchor'
+        (a point of the window; default: its center)."""
         if not self.doc:
             return
-        pos = self.save_pos()
-        self.zoom = max(0.25, min(8.0, z))
+        z = max(0.25, min(8.0, z))
+        vp = self.viewport()
+        ax = anchor.x() if anchor is not None else vp.width() / 2
+        ay = anchor.y() if anchor is not None else vp.height() / 2
+        vb, hb = self.verticalScrollBar(), self.horizontalScrollBar()
+        # which page, and which point of it (in page units), is under the anchor
+        cy, cx = vb.value() + ay, hb.value() + ax
+        target = None
+        for w in self.pages:
+            pos = w.mapTo(self.container, QPoint(0, 0))
+            if pos.y() <= cy:
+                target = (w.pno, (cx - pos.x()) / self.zoom, (cy - pos.y()) / self.zoom)
+        self.zoom = z
         self.apply_sizes()
-        self.restore_pos(pos)
+        if target is None:
+            self.win.update_zoom()
+            return
+        # let Qt finish laying out the resized pages before scrolling
+        self.vbox.activate()
+        for r in self.rows:
+            r.layout().activate()
+        QApplication.sendPostedEvents()
+        self.vbox.activate()
+        pno, px, py = target
+
+        def place():
+            w = self.pages[pno]
+            pos = w.mapTo(self.container, QPoint(0, 0))
+            vb.setValue(int(round(pos.y() + py * self.zoom - ay)))
+            hb.setValue(int(round(pos.x() + px * self.zoom - ax)))
+        place()
+        QTimer.singleShot(0, place)          # once more after any late layout pass
         self.win.update_zoom()
 
     def actual_size(self):
@@ -1237,7 +1267,8 @@ class Viewer(QScrollArea):
 
     def wheelEvent(self, e):
         if e.modifiers() & Qt.ControlModifier:
-            self.set_zoom(self.zoom * 1.1 ** (e.angleDelta().y() / 120))
+            self.set_zoom(self.zoom * 1.1 ** (e.angleDelta().y() / 120),
+                          anchor=e.position())        # keep the spot under the mouse
             e.accept()
         else:
             super().wheelEvent(e)
