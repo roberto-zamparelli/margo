@@ -64,13 +64,14 @@ try:
 except ImportError:  # older PyMuPDF
     import fitz
 
-from PySide6.QtCore import Qt, QTimer, QPointF, QRectF, QEvent, QByteArray, QUrl, QPoint
+from PySide6.QtCore import (Qt, QTimer, QPointF, QRectF, QEvent, QByteArray, QUrl, QPoint,
+                            QLoggingCategory)
 from PySide6.QtGui import (QImage, QPainter, QColor, QPen, QFont, QKeySequence,
                            QAction, QActionGroup, QGuiApplication, QPolygonF,
                            QPalette, QFontDatabase, QDesktopServices, QPixmap,
                            QIcon, QClipboard, QShortcut)
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QScrollArea,
-                               QVBoxLayout, QHBoxLayout, QFileDialog, QMessageBox, QMenu,
+                               QVBoxLayout, QFileDialog, QMessageBox, QMenu,
                                QInputDialog, QLabel, QToolButton, QSizePolicy, QDockWidget,
                                QLineEdit, QListWidget, QListWidgetItem, QPlainTextEdit,
                                QPushButton, QToolBar)
@@ -919,13 +920,11 @@ class Viewer(QScrollArea):
     def __init__(self, win):
         super().__init__()
         self.win = win
+        # The pages are placed by hand (see relayout): Qt's layouts cannot handle
+        # more than about 524,000 pixels, i.e. long documents.
         self.container = QWidget()
-        self.vbox = QVBoxLayout(self.container)
-        self.vbox.setSpacing(10)
-        self.vbox.setContentsMargins(10, 10, 10, 10)
-        self.vbox.setAlignment(Qt.AlignHCenter)
         self.setWidget(self.container)
-        self.setWidgetResizable(True)
+        self.setWidgetResizable(False)
         self.setBackgroundRole(QPalette.Dark)
 
         self.doc = None
@@ -1089,26 +1088,39 @@ class Viewer(QScrollArea):
             pass                        # probably still being written: retry later
 
     # ---------------------------------------------------- geometry
+    MARGIN = 10                         # around the pages (pixels)
+    SPACING = 10                        # between pages
+
     def build_rows(self):
         """Put the pages in rows: one per row, or two side by side (facing)."""
-        for w in self.pages:
-            w.setParent(None)
-        for r in self.rows:
-            r.setParent(None)
-            r.deleteLater()
-        self.rows = []
         step = 2 if self.facing else 1
-        for i in range(0, len(self.pages), step):
-            row = QWidget()
-            h = QHBoxLayout(row)
-            h.setContentsMargins(0, 0, 0, 0)
-            h.setSpacing(10)
-            h.setAlignment(Qt.AlignHCenter)
-            for w in self.pages[i:i + step]:
-                h.addWidget(w)
-                w.show()
-            self.vbox.addWidget(row)
-            self.rows.append(row)
+        self.rows = [self.pages[i:i + step] for i in range(0, len(self.pages), step)]
+        for w in self.pages:
+            if w.parent() is not self.container:
+                w.setParent(self.container)
+            w.show()
+        self.relayout()
+
+    def relayout(self):
+        """Place the pages: rows centered horizontally, one below the other."""
+        if not self.rows:
+            self.container.setFixedSize(self.viewport().size())
+            return
+        m, sp = self.MARGIN, self.SPACING
+        widths = [sum(w.width() for w in row) + sp * (len(row) - 1) for row in self.rows]
+        cw = max(self.viewport().width(), max(widths) + 2 * m)
+        y = m
+        for row, rw in zip(self.rows, widths):
+            x = max(m, (cw - rw) // 2)
+            for w in row:
+                w.move(x, y)
+                x += w.width() + sp
+            y += max(w.height() for w in row) + sp
+        self.container.setFixedSize(cw, max(self.viewport().height(), y - sp + m))
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self.relayout()
 
     def set_facing(self, on):
         if on == self.facing:
@@ -1140,6 +1152,7 @@ class Viewer(QScrollArea):
             r = self.doc[w.pno].rect
             w.setFixedSize(int(r.width * self.zoom + 0.5), int(r.height * self.zoom + 0.5))
         self.cache.clear()
+        self.relayout()
 
     def save_pos(self):
         if not self.pages:
@@ -1161,9 +1174,6 @@ class Viewer(QScrollArea):
             self.verticalScrollBar().setValue(int(self.page_top(w) + f * w.height()))
             if len(pos) > 2:
                 self.horizontalScrollBar().setValue(pos[2])
-        self.vbox.activate()
-        for r in self.rows:
-            r.layout().activate()
         go()
         QTimer.singleShot(0, go)
 
@@ -1189,12 +1199,6 @@ class Viewer(QScrollArea):
         if target is None:
             self.win.update_zoom()
             return
-        # let Qt finish laying out the resized pages before scrolling
-        self.vbox.activate()
-        for r in self.rows:
-            r.layout().activate()
-        QApplication.sendPostedEvents()
-        self.vbox.activate()
         pno, px, py = target
 
         def place():
@@ -1230,7 +1234,7 @@ class Viewer(QScrollArea):
         if not self.doc:
             return
         maxw = max(self.doc[i].rect.width for i in range(self.doc.page_count))
-        avail = self.viewport().width() - 2 * self.vbox.contentsMargins().left() - 4
+        avail = self.viewport().width() - 2 * self.MARGIN - 4
         if not self.verticalScrollBar().isVisible():
             avail -= self.verticalScrollBar().sizeHint().width()
         if self.facing and self.doc.page_count > 1:
@@ -1309,9 +1313,6 @@ class Viewer(QScrollArea):
         if not self.doc or not (0 <= pno < len(self.pages)):
             return
         self.push_history()
-        self.vbox.activate()
-        for r in self.rows:
-            r.layout().activate()
         w = self.pages[pno]
         top = self.page_top(w) + (y * self.zoom - 30 if y is not None else -5)
         self.verticalScrollBar().setValue(int(max(0, top)))
@@ -1424,7 +1425,6 @@ class Viewer(QScrollArea):
 
     def scroll_to_rect(self, pno, r):
         """Make a page rectangle visible (centered if it was out of view)."""
-        self.vbox.activate()
         w = self.pages[pno]
         pos = w.mapTo(self.container, QPoint(0, 0))
         cy = pos.y() + (r.y0 + r.y1) / 2 * self.zoom
@@ -3147,6 +3147,8 @@ def main():
         _tell("margo: file not found: %s" % opts.file, error=True)
         return
     use_desktop_dialogs()
+    # harmless notice from the desktop portal when the app is started from the menu
+    QLoggingCategory.setFilterRules("qt.qpa.services.warning=false")
     app = MargoApp(sys.argv[:1] + unknown)
     app.setApplicationName("Margo")
     app.setDesktopFileName("margo")
