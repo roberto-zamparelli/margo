@@ -49,7 +49,7 @@ FILES
 import sys
 import os
 
-VERSION = "0.10"
+VERSION = "0.11"
 REPO_URL = "https://github.com/roberto-zamparelli/margo"
 import json
 import math
@@ -3011,6 +3011,19 @@ def selftest():
     print("Margo selftest OK", VERSION)
 
 
+def use_desktop_dialogs():
+    """On Linux, show the desktop's own Open/Save dialogs (KDE's with Places
+    and recent files under Plasma, GNOME's under GNOME, ...). The Qt that
+    comes with PySide6 cannot load KDE's own integration plugin, but it can
+    ask the desktop through the XDG desktop portal; where no portal is
+    running, Qt falls back to its own dialog."""
+    if not sys.platform.startswith("linux"):
+        return
+    if os.environ.get("QT_QPA_PLATFORMTHEME", "") in ("xdgdesktopportal", "gtk3"):
+        return                                   # an explicit choice we can honour
+    os.environ["QT_QPA_PLATFORMTHEME"] = "xdgdesktopportal"
+
+
 def main():
     if len(sys.argv) == 3 and sys.argv[1] == "--write-icon":    # used by install.sh
         with open(sys.argv[2], "w") as f:
@@ -3019,6 +3032,7 @@ def main():
     if len(sys.argv) == 2 and sys.argv[1] == "--selftest":
         selftest()
         return
+    use_desktop_dialogs()
     app = MargoApp(sys.argv)
     app.setApplicationName("Margo")
     app.setDesktopFileName("margo")
