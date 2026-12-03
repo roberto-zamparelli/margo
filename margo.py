@@ -39,9 +39,13 @@ SEARCH AND COMMENTS
   options: match case, whole words).  F9 list of all comments, with search:
   click one to edit its text, double-click to go to it.
 
-FILES
-  Ctrl+S save annotations into the PDF, Ctrl+Shift+S save as, Ctrl+O open,
-  Ctrl+Z undo. The PDF is reloaded automatically when it changes on disk
+FILES AND DOCUMENTS (File, View, Window and Help menus)
+  Ctrl+O open (several files at once are fine: each gets its own view),
+  Ctrl+W close, Ctrl+S save annotations into the PDF, Ctrl+Shift+S save as,
+  Ctrl+P print (annotations included), Ctrl+Z undo. File > Save Clean Copy
+  saves a copy without comments, marks and/or drawings. With two or more documents
+  open, the Window menu lists them; Ctrl+Tab / Ctrl+Shift+Tab switch between
+  them. The PDF is reloaded automatically when it changes on disk
   (e.g. after a LaTeX run). Annotations are standard PDF annotations,
   visible in Okular, Evince, Acrobat, etc.
 """
@@ -49,7 +53,7 @@ FILES
 import sys
 import os
 
-VERSION = "0.13"
+VERSION = "0.14"
 REPO_URL = "https://github.com/roberto-zamparelli/margo"
 import json
 import math
@@ -65,16 +69,18 @@ except ImportError:  # older PyMuPDF
     import fitz
 
 from PySide6.QtCore import (Qt, QTimer, QPointF, QRectF, QEvent, QByteArray, QUrl, QPoint,
-                            QLoggingCategory)
+                            QLoggingCategory, QSettings)
 from PySide6.QtGui import (QImage, QPainter, QColor, QPen, QFont, QKeySequence,
                            QAction, QActionGroup, QGuiApplication, QPolygonF,
                            QPalette, QFontDatabase, QDesktopServices, QPixmap,
-                           QIcon, QClipboard, QShortcut)
+                           QIcon, QClipboard, QShortcut, QPageLayout)
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QScrollArea,
                                QVBoxLayout, QFileDialog, QMessageBox, QMenu,
                                QInputDialog, QLabel, QToolButton, QSizePolicy, QDockWidget,
                                QLineEdit, QListWidget, QListWidgetItem, QPlainTextEdit,
-                               QPushButton, QToolBar)
+                               QPushButton, QToolBar, QStackedWidget, QProgressDialog,
+                               QDialog, QDialogButtonBox, QCheckBox)
+from PySide6.QtPrintSupport import QPrinter, QPrintDialog, QAbstractPrintDialog
 
 # ---------------------------------------------------------------- settings
 COMMENT_COLOR = (0.78, 0.0, 0.0)     # RGB 0..1
@@ -637,6 +643,50 @@ def write_line(page, p1, p2, color=INK_COLOR, width=INK_WIDTH):
     annot.set_info(title=AUTHOR)
     annot.update()
     return annot.xref
+
+
+def _pkg_version(name, module=None):
+    """Version of an installed library, whatever the library exposes."""
+    try:
+        from importlib.metadata import version
+        return version(name)
+    except Exception:
+        pass
+    if module is None:
+        try:
+            module = __import__(name)
+        except Exception:
+            return "?"
+    for attr in ("__version__", "VersionBind", "version"):
+        v = getattr(module, attr, None)
+        if isinstance(v, str):
+            return v
+    return "?"
+
+
+def clean_copy(doc, path, kinds):
+    """Write a copy of doc without the annotations whose type is in 'kinds'
+    (Margo's comment arrows go with the comments). Returns how many were removed."""
+    copy = fitz.open("pdf", doc.tobytes())
+    removed = 0
+    leaders = "FreeText" in kinds
+    for page in copy:
+        doomed = []
+        for a in page.annots():
+            t = a.type[1]
+            d = margo_data(copy, a.xref) or {}
+            if t in kinds and not (t == "PolyLine" and d.get("kind") == "leader" and not leaders):
+                doomed.append(a.xref)
+            elif t == "PolyLine" and d.get("kind") == "leader" and leaders:
+                doomed.append(a.xref)
+        for x in doomed:
+            a = find_annot(page, x)
+            if a is not None:
+                page.delete_annot(a)
+                removed += 1
+    copy.save(path, garbage=3, deflate=True)
+    copy.close()
+    return removed
 
 
 def find_annot(page, xref):
@@ -2558,24 +2608,81 @@ def _swatch(rgb):
 class MainWindow(QMainWindow):
     def __init__(self, path=None):
         super().__init__()
-        self.viewer = v = Viewer(self)
-        self.setCentralWidget(v)
-        tb = self.addToolBar("Tools")
-        tb.setMovable(False)
+        # one Viewer per open document, stacked; self.viewer is the visible one
+        self.stack = QStackedWidget()
+        self.setCentralWidget(self.stack)
+        self.viewers = []
+        self._viewer = None
+        self.switch_to(self.new_viewer(), sync=False)
+        V = lambda: self.viewer                     # the current viewer, at call time
 
-        def action(label, keys, slot, bar=tb, tip=None):
+        def action(label, keys, slot, bar=None, tip=None, menu=None, checkable=False):
             a = QAction(label, self)
-            a.setToolTip("%s (%s)" % (tip or label, ", ".join(keys)))
-            a.setShortcuts([QKeySequence(k) for k in keys])
+            a.setCheckable(checkable)
+            if keys:
+                a.setShortcuts([QKeySequence(k) for k in keys])
+                a.setToolTip("%s (%s)" % (tip or label, ", ".join(keys)))
+            elif tip:
+                a.setToolTip(tip)
             a.triggered.connect(slot)
             if bar is not None:
                 bar.addAction(a)
-            else:
-                self.addAction(a)
+            if menu is not None:
+                menu.addAction(a)
+            if bar is None and menu is None:
+                self.addAction(a)                    # shortcut only
             return a
 
-        self.act_back = action("◀", ["Alt+Left"], v.go_back, tip="Back")
-        self.act_fwd = action("▶", ["Alt+Right"], v.go_forward, tip="Forward")
+        # ------------------------------------------------ menus
+        mb = self.menuBar()
+        fm = mb.addMenu("&File")
+        action("&Open…", ["Ctrl+O"], self.open_dialog, menu=fm)
+        self.recent_menu = fm.addMenu("Open &Recent")
+        self.recent_menu.aboutToShow.connect(self.fill_recent_menu)
+        action("&Close", ["Ctrl+W"], self.close_document, menu=fm)
+        fm.addSeparator()
+        action("&Save", ["Ctrl+S"], lambda: V().save(), menu=fm)
+        action("Save &As…", ["Ctrl+Shift+S"], lambda: V().save_as(), menu=fm)
+        action("Save C&lean Copy…", [], self.save_clean_copy, menu=fm,
+               tip="Save a copy without comments, marks and/or drawings")
+        fm.addSeparator()
+        action("&Print…", ["Ctrl+P"], self.print_document, menu=fm)
+        fm.addSeparator()
+        action("&Quit", ["Ctrl+Q"], self.close, menu=fm)
+
+        vm = mb.addMenu("&View")
+        self.act_facing = action("&Facing pages", ["F"],
+                                 lambda: V().set_facing(self.act_facing.isChecked()),
+                                 menu=vm, checkable=True)
+        action("&Presentation", ["F5"], lambda: V().present(), menu=vm,
+               tip="Full screen, one page at a time; Esc leaves")
+        self.act_comments = action("&Comments panel", ["F9"], lambda: self.toggle_comments(),
+                                   menu=vm, checkable=True)
+        vm.addSeparator()
+        action("&Find…", ["Ctrl+F"], lambda: self.open_find(), menu=vm)
+        action("&Go to page…", ["Ctrl+G"], lambda: V().go_to_page_dialog(), menu=vm)
+        # zoom: toolbar buttons and keys only
+        action("Zoom in", ["Ctrl++", "Ctrl+="], lambda: V().zoom_step(1))
+        action("Zoom out", ["Ctrl+-"], lambda: V().zoom_step(-1))
+        action("Fit width", ["Ctrl+0"], lambda: V().fit_width())
+
+        self.win_menu = mb.addMenu("&Window")
+        self.win_menu.menuAction().setVisible(False)
+        action("Next document", ["Ctrl+Tab", "Ctrl+PgDown"], lambda: self.cycle_document(1))
+        action("Previous document", ["Ctrl+Shift+Tab", "Ctrl+PgUp"],
+               lambda: self.cycle_document(-1))
+
+        hm = mb.addMenu("&Help")
+        action("&Quick reference", ["F1"], self.show_help, menu=hm)
+        about = action("&About Margo", [], self.show_about, menu=hm)
+        about.setMenuRole(QAction.MenuRole.NoRole)
+
+        # ------------------------------------------------ toolbar
+        tb = self.addToolBar("Tools")
+        tb.setMovable(False)
+        self.act_back = action("◀", ["Alt+Left"], lambda: V().go_back(), bar=tb, tip="Back")
+        self.act_fwd = action("▶", ["Alt+Right"], lambda: V().go_forward(), bar=tb,
+                              tip="Forward")
         tb.addSeparator()
         group = QActionGroup(self)
         self.tool_actions = {}
@@ -2588,60 +2695,42 @@ class MainWindow(QMainWindow):
                 a.setToolTip("<b>%s (%s)</b><br>%s" % (label, key, TOOL_HELP[tool]))
             else:
                 a.setToolTip("<b>%s</b><br>%s" % (label, TOOL_HELP[tool]))
-            a.triggered.connect(lambda _=False, t=tool: v.set_tool(t))
+            a.triggered.connect(lambda _=False, t=tool: V().set_tool(t))
             group.addAction(a)
             tb.addAction(a)
             self.tool_actions[tool] = a
         self.tool_actions["view"].setChecked(True)
         tb.addSeparator()
-        action("Open", ["Ctrl+O"], self.open_dialog)
-        action("Save", ["Ctrl+S"], v.save)
-        action("Save as…", ["Ctrl+Shift+S"], v.save_as)
-        action("Undo", ["Ctrl+Z"], v.undo_last)
-        self.act_zout = action("−", ["Ctrl+-"], lambda: v.zoom_step(-1), tip="Zoom out")
+        action("Undo", ["Ctrl+Z"], lambda: V().undo_last(), bar=tb)
+        tb.addSeparator()
+        self.act_zout = QAction("−", self)
+        self.act_zout.triggered.connect(lambda: V().zoom_step(-1))
+        tb.addAction(self.act_zout)
         self.zoom_btn = QToolButton()
         self.zoom_btn.setAutoRaise(True)
         self.zoom_btn.setPopupMode(QToolButton.InstantPopup)
         zm = QMenu(self.zoom_btn)
         for pc in (50, 75, 100, 125, 150, 200, 300, 400):
-            zm.addAction("%d%%" % pc, lambda pc=pc: v.set_percent(pc))
+            zm.addAction("%d%%" % pc, lambda pc=pc: V().set_percent(pc))
         zm.addSeparator()
-        zm.addAction("Fit width", v.fit_width)
+        zm.addAction("Fit width", lambda: V().fit_width())
         self.zoom_btn.setMenu(zm)
         tb.addWidget(self.zoom_btn)
-        self.act_zin = action("+", ["Ctrl++", "Ctrl+="], lambda: v.zoom_step(1), tip="Zoom in")
-        action("Fit", ["Ctrl+0"], v.fit_width, tip="Fit width")
-        tb.addSeparator()
-        self.act_facing = action("Facing", ["F"], lambda: v.set_facing(self.act_facing.isChecked()),
-                                 tip="Facing pages, side by side")
-        self.act_facing.setCheckable(True)
-        self.act_comments = action("Comments", ["F9"], lambda: self.toggle_comments(),
-                                   tip="List of all comments, with search")
-        self.act_comments.setCheckable(True)
-        action("Present", ["F5"], v.present,
-               tip="Presentation: full screen, one page at a time; "
-                   "arrows / space / click to move, Esc to leave")
+        self.act_zin = QAction("+", self)
+        self.act_zin.triggered.connect(lambda: V().zoom_step(1))
+        tb.addAction(self.act_zin)
+        a = QAction("Fit", self)
+        a.setToolTip("Fit width (Ctrl+0)")
+        a.triggered.connect(lambda: V().fit_width())
+        tb.addAction(a)
         self.counter = QToolButton()
         self.counter.setAutoRaise(True)
         self.counter.setToolTip("Go to page (Ctrl+G)")
-        self.counter.clicked.connect(v.go_to_page_dialog)
+        self.counter.clicked.connect(lambda: V().go_to_page_dialog())
         spacer = QWidget()
         spacer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         tb.addWidget(spacer)
         tb.addWidget(self.counter)
-        hb = QToolButton()
-        hb.setText("?")
-        hb.setAutoRaise(True)
-        hb.setToolTip("Help and About")
-        hb.setPopupMode(QToolButton.InstantPopup)
-        hm = QMenu(hb)
-        hm.addAction("Quick reference (F1)", self.show_help)
-        hm.addAction("About Margo", self.show_about)
-        hb.setMenu(hm)
-        tb.addWidget(hb)
-        action("Quick reference", ["F1"], self.show_help, bar=None)
-        action("Go to page", ["Ctrl+G"], v.go_to_page_dialog, bar=None)
-        action("Quit", ["Ctrl+Q"], self.close, bar=None)
 
         # second row: options of the current tool
         self.addToolBarBreak()
@@ -2653,8 +2742,8 @@ class MainWindow(QMainWindow):
             a = QAction(_style_icon(st), label, self, checkable=True)
             a.setToolTip("%s (%s)" % (label, key))
             # hidden toolbar actions lose their shortcuts, so keys live on the window
-            action(label, [key], lambda _=False, st=st: v.set_mark_style(st), bar=None)
-            a.triggered.connect(lambda _=False, st=st: v.set_mark_style(st))
+            action(label, [key], lambda _=False, st=st: V().set_mark_style(st))
+            a.triggered.connect(lambda _=False, st=st: V().set_mark_style(st))
             sgroup.addAction(a)
             ob.addAction(a)
             self.style_actions[st] = a
@@ -2663,8 +2752,8 @@ class MainWindow(QMainWindow):
         cgroup = QActionGroup(self)
         for i, (name, rgb) in enumerate(HIGHLIGHT_COLORS):
             a = QAction(_swatch(rgb), "%s (%d)" % (name, i + 1), self, checkable=True)
-            action(name, [str(i + 1)], lambda _=False, i=i: v.set_hl_color(i), bar=None)
-            a.triggered.connect(lambda _=False, i=i: v.set_hl_color(i))
+            action(name, [str(i + 1)], lambda _=False, i=i: V().set_hl_color(i))
+            a.triggered.connect(lambda _=False, i=i: V().set_hl_color(i))
             cgroup.addAction(a)
             ob.addAction(a)
             self.color_actions.append(a)
@@ -2676,9 +2765,8 @@ class MainWindow(QMainWindow):
 
         self.build_comments_panel()
         self.build_find_bar()
-        action("Find", ["Ctrl+F"], self.open_find, bar=None)
-        action("Find next", ["F3"], lambda: self.find_step(1), bar=None)
-        action("Find previous", ["Shift+F3"], lambda: self.find_step(-1), bar=None)
+        action("Find next", ["F3"], lambda: self.find_step(1))
+        action("Find previous", ["Shift+F3"], lambda: self.find_step(-1))
         self.save_label = QLabel()
         self.statusBar().addPermanentWidget(self.save_label)
         self.resize(1000, 1150)
@@ -2691,7 +2779,14 @@ class MainWindow(QMainWindow):
         v = self.viewer
         name = os.path.basename(v.path) if v.path else "Margo"
         dirty = bool(v.path and v.dirty)
-        self.setWindowTitle("%s%s — Margo" % (name, " *" if dirty else ""))
+        n = len(self.open_viewers()) if hasattr(self, "viewers") else 0
+        if not v.path:
+            self.setWindowTitle("Margo")
+        else:
+            self.setWindowTitle("%s%s%s — Margo" % (name, " *" if dirty else "",
+                                                     "  (%d documents)" % n if n > 1 else ""))
+        if hasattr(self, "win_menu"):
+            self.rebuild_window_menu()
         if not v.path:
             self.save_label.setText("")
         elif dirty:
@@ -2700,8 +2795,16 @@ class MainWindow(QMainWindow):
             self.save_label.setText("<span style='color:#808080'>saved</span>")
 
     # ---------------------------------------------------- help
-    def show_about(self):
-        import PySide6
+    def show_about(self, *_):
+        try:
+            self._show_about()
+        except Exception as ex:                   # never fail silently
+            import traceback
+            traceback.print_exc()
+            QMessageBox.information(self, "About Margo",
+                                    "Margo %s\n\n(details unavailable: %s)" % (VERSION, ex))
+
+    def _show_about(self):
         try:
             from PySide6.QtCore import qVersion
             qt = qVersion()
@@ -2727,12 +2830,11 @@ class MainWindow(QMainWindow):
             "Public License, version 3 or later, and comes with no warranty.</p>"
             "<p>Vibe-coded by <b>Roberto Zamparelli</b> with <b>Claude Opus 5.5</b> "
             "(Anthropic), 2026.</p>%s"
-            % (VERSION, sys.version.split()[0], qt, PySide6.__version__,
-               getattr(fitz, "VersionBind", getattr(fitz, "__version__", "?")),
-               np.__version__, repo))
+            % (VERSION, sys.version.split()[0], qt, _pkg_version("PySide6"),
+               _pkg_version("pymupdf", fitz), _pkg_version("numpy", np), repo))
         box.exec()
 
-    def show_help(self):
+    def show_help(self, *_):
         box = QMessageBox(self)
         box.setWindowTitle("Margo — quick reference")
         box.setText("Margo %s — quick reference" % VERSION)
@@ -2975,17 +3077,263 @@ class MainWindow(QMainWindow):
         self.act_back.setEnabled(bool(self.viewer.back))
         self.act_fwd.setEnabled(bool(self.viewer.fwd))
 
+    # ---------------------------------------------------- several documents
+    @property
+    def viewer(self):
+        return self._viewer
+
+    def new_viewer(self):
+        v = Viewer(self)
+        cur = self._viewer
+        if cur is not None:                   # same tool and colors as the current one
+            v.tool, v.mark_style, v.colors = cur.tool, cur.mark_style, dict(cur.colors)
+        self.stack.addWidget(v)
+        self.viewers.append(v)
+        return v
+
+    def switch_to(self, v, sync=True):
+        old = self._viewer
+        if old is not None and old is not v:
+            old.commit_comment()
+            old.clear_text_sel()
+            # the tools are the same for all documents
+            v.tool, v.mark_style, v.colors = old.tool, old.mark_style, dict(old.colors)
+        self._viewer = v
+        self.stack.setCurrentWidget(v)
+        if not sync:
+            return
+        self.tool_actions[v.tool].setChecked(True)
+        for w in v.pages:
+            w.setCursor(v.CURSORS[v.tool])
+        self.act_facing.setChecked(v.facing)
+        self.sync_options()
+        self.update_title()
+        self.update_zoom()
+        self.update_counter()
+        self.update_nav()
+        self.refresh_comments()
+        if hasattr(self, "f_count"):
+            self.f_count.setText("")
+        self.rebuild_window_menu()
+        if v.pages:
+            v.pages[v.current_page()].setFocus()
+
+    def open_viewers(self):
+        return [v for v in self.viewers if v.doc is not None]
+
+    def rebuild_window_menu(self):
+        m = self.win_menu
+        m.clear()
+        docs = self.open_viewers()
+        for i, v in enumerate(docs):
+            a = m.addAction("%s%s" % (os.path.basename(v.path), " *" if v.dirty else ""))
+            a.setCheckable(True)
+            a.setChecked(v is self.viewer)
+            a.setToolTip(v.path)
+            a.triggered.connect(lambda _=False, v=v: self.switch_to(v))
+        m.addSeparator()
+        m.addAction("Next document\tCtrl+Tab", lambda: self.cycle_document(1))
+        m.addAction("Previous document\tCtrl+Shift+Tab", lambda: self.cycle_document(-1))
+        m.menuAction().setVisible(len(docs) >= 2)
+
+    def cycle_document(self, step):
+        docs = self.open_viewers()
+        if len(docs) < 2 or self.viewer not in docs:
+            return
+        self.switch_to(docs[(docs.index(self.viewer) + step) % len(docs)])
+
     def open_path(self, path):
-        if not self.maybe_save():
+        """Open a PDF in its own view (or switch to it if it is already open)."""
+        ap = os.path.abspath(path)
+        for v in self.viewers:
+            if v.path == ap and v.doc is not None:
+                self.switch_to(v)
+                return
+        prev = self.viewer
+        v = prev if prev.doc is None else self.new_viewer()
+        self.switch_to(v, sync=False)
+        try:
+            v.load(path)
+        except Exception as ex:
+            if v is not prev:
+                self.discard_viewer(v)
+            self.switch_to(prev)
+            QMessageBox.critical(self, "Cannot open", "%s\n\n%s" % (path, ex))
+            return
+        self.switch_to(v)
+        self.add_recent(ap)
+        opts, self.startup = getattr(self, "startup", None), None
+        if opts is not None and v.doc:
+            QTimer.singleShot(150, lambda: self.apply_startup(opts))   # after fit width
+
+    def discard_viewer(self, v):
+        if v.presentation:
+            v.presentation.close()
+        if v.doc is not None:
+            v.doc.close()
+            v.doc = None
+        v.poll.stop()
+        self.stack.removeWidget(v)
+        self.viewers.remove(v)
+        v.deleteLater()
+
+    def close_document(self):
+        v = self.viewer
+        if v.doc is None:
+            return
+        if not self.maybe_save(v):
+            return
+        docs = self.open_viewers()
+        i = docs.index(v)
+        others = [d for d in docs if d is not v]
+        if others:
+            nxt = others[min(i, len(others) - 1)]
+        else:
+            nxt = self.new_viewer()              # keep an empty view
+        self.switch_to(nxt)
+        self.discard_viewer(v)
+        self.rebuild_window_menu()
+        self.update_title()
+
+    # ---------------------------------------------------- recent files
+    def add_recent(self, path):
+        st = QSettings("Margo", "Margo")
+        rec = [p for p in (st.value("recent", []) or []) if p != path]
+        st.setValue("recent", ([path] + rec)[:12])
+
+    def fill_recent_menu(self):
+        m = self.recent_menu
+        m.clear()
+        rec = [p for p in (QSettings("Margo", "Margo").value("recent", []) or [])
+               if os.path.exists(p)]
+        if not rec:
+            a = m.addAction("(none)")
+            a.setEnabled(False)
+            return
+        for p in rec:
+            a = m.addAction(os.path.basename(p), lambda p=p: self.open_path(p))
+            a.setToolTip(p)
+        m.addSeparator()
+        m.addAction("Clear list", lambda: QSettings("Margo", "Margo").setValue("recent", []))
+
+    # ---------------------------------------------------- clean copy
+    CLEAN_GROUPS = [
+        ("comments", "Comments and notes (with their arrows)",
+         {"FreeText", "Text", "Caret", "FileAttachment", "Sound"}),
+        ("marks", "Highlights, underlines, strike-outs, wavy lines",
+         {"Highlight", "Underline", "StrikeOut", "Squiggly"}),
+        ("drawings", "Drawings, lines, shapes and stamps",
+         {"Ink", "Line", "PolyLine", "Polygon", "Square", "Circle", "Stamp", "Redact"}),
+    ]
+
+    def save_clean_copy(self):
+        """Save a copy of the document without (some of) its annotations;
+        links and form fields are kept, the open document is not changed."""
+        v = self.viewer
+        if v.doc is None:
+            return
+        v.commit_comment()
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Save clean copy")
+        lay = QVBoxLayout(dlg)
+        lay.addWidget(QLabel("Save a copy of <b>%s</b> without:" % os.path.basename(v.path)))
+        boxes = {}
+        for key, label, _ in self.CLEAN_GROUPS:
+            cb = QCheckBox(label)
+            cb.setChecked(True)
+            lay.addWidget(cb)
+            boxes[key] = cb
+        note = QLabel("Links and form fields are kept. The open document is not changed.")
+        note.setStyleSheet("color: palette(mid)")
+        lay.addWidget(note)
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.accepted.connect(dlg.accept)
+        bb.rejected.connect(dlg.reject)
+        lay.addWidget(bb)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        kinds = set()
+        for key, _, types in self.CLEAN_GROUPS:
+            if boxes[key].isChecked():
+                kinds |= types
+        if not kinds:
+            return
+        base, ext = os.path.splitext(v.path)
+        new, _ = QFileDialog.getSaveFileName(self, "Save clean copy", base + "-clean" + ext,
+                                             "PDF files (*.pdf)")
+        if not new:
+            return
+        if not new.lower().endswith(".pdf"):
+            new += ".pdf"
+        if os.path.abspath(new) == v.path:
+            QMessageBox.warning(self, "Save clean copy",
+                                "Choose a different name: the clean copy cannot replace "
+                                "the document that is open.")
             return
         try:
-            self.viewer.load(path)
+            n = clean_copy(v.doc, new, kinds)
         except Exception as ex:
-            QMessageBox.critical(self, "Cannot open", "%s\n\n%s" % (path, ex))
-        self.update_nav()
-        opts, self.startup = getattr(self, "startup", None), None
-        if opts is not None and self.viewer.doc:
-            QTimer.singleShot(150, lambda: self.apply_startup(opts))   # after fit width
+            QMessageBox.critical(self, "Save clean copy", str(ex))
+            return
+        self.statusBar().showMessage("Clean copy saved as %s (%d annotation%s removed)."
+                                     % (os.path.basename(new), n, "" if n == 1 else "s"), 6000)
+
+    # ---------------------------------------------------- printing
+    def print_document(self):
+        v = self.viewer
+        if v.doc is None:
+            return
+        v.commit_comment()
+        doc = v.doc
+        n = doc.page_count
+        printer = QPrinter(QPrinter.PrinterMode.HighResolution)
+        printer.setDocName(os.path.basename(v.path))
+        r0 = doc[0].rect
+        printer.setPageOrientation(QPageLayout.Landscape if r0.width > r0.height
+                                   else QPageLayout.Portrait)
+        dlg = QPrintDialog(printer, self)
+        dlg.setWindowTitle("Print %s" % os.path.basename(v.path))
+        dlg.setMinMax(1, n)
+        dlg.setOption(QAbstractPrintDialog.PrintDialogOption.PrintCurrentPage, True)
+        dlg.setOption(QAbstractPrintDialog.PrintDialogOption.PrintPageRange, True)
+        if dlg.exec() != QPrintDialog.DialogCode.Accepted:
+            return
+        rng = printer.printRange()
+        if rng == QPrinter.PrintRange.PageRange:
+            pages = list(range(max(1, printer.fromPage()) - 1, min(n, printer.toPage())))
+        elif rng == QPrinter.PrintRange.CurrentPage:
+            pages = [v.current_page()]
+        else:
+            pages = list(range(n))
+        dpi = min(printer.resolution(), 300)
+        painter = QPainter()
+        if not painter.begin(printer):
+            QMessageBox.critical(self, "Print", "Could not start printing.")
+            return
+        prog = QProgressDialog("Printing…", "Cancel", 0, len(pages), self)
+        prog.setWindowModality(Qt.WindowModal)
+        prog.setMinimumDuration(500)
+        try:
+            for k, pno in enumerate(pages):
+                if prog.wasCanceled():
+                    printer.abort()
+                    break
+                prog.setValue(k)
+                QApplication.processEvents()
+                if k:
+                    printer.newPage()
+                pix = doc[pno].get_pixmap(dpi=dpi, alpha=False)     # with annotations
+                img = QImage(pix.samples, pix.width, pix.height, pix.stride,
+                             QImage.Format_RGB888).copy()
+                area = painter.viewport()
+                sc = min(area.width() / img.width(), area.height() / img.height())
+                w, h = img.width() * sc, img.height() * sc
+                painter.drawImage(QRectF((area.width() - w) / 2, (area.height() - h) / 2, w, h),
+                                  img)
+        finally:
+            painter.end()
+            prog.setValue(len(pages))
+        self.statusBar().showMessage("Sent %d page(s) to the printer." % len(pages), 4000)
 
     def apply_startup(self, opts):
         """Command line options: facing pages, zoom, page, search, presentation."""
@@ -3009,18 +3357,21 @@ class MainWindow(QMainWindow):
 
     def open_dialog(self):
         start = os.path.dirname(self.viewer.path) if self.viewer.path else os.getcwd()
-        path, _ = QFileDialog.getOpenFileName(self, "Open PDF", start, "PDF files (*.pdf)")
-        if path:
-            self.open_path(path)
+        paths, _ = QFileDialog.getOpenFileNames(self, "Open PDF", start, "PDF files (*.pdf)")
+        for p in paths:
+            self.open_path(p)
 
-    def maybe_save(self):
-        v = self.viewer
+    def maybe_save(self, v=None):
+        v = v or self.viewer
         if v.session and v.session.text:
             v.commit_comment()
         if not v.doc or not v.dirty:
             return True
+        if v is not self.viewer:
+            self.switch_to(v)
         ans = QMessageBox.question(
-            self, "Unsaved annotations", "Save your annotations into the PDF?",
+            self, "Unsaved annotations",
+            "Save your annotations into %s?" % os.path.basename(v.path),
             QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel)
         if ans == QMessageBox.Save:
             v.save()
@@ -3037,10 +3388,11 @@ class MainWindow(QMainWindow):
             super().keyPressEvent(e)
 
     def closeEvent(self, e):
-        if self.maybe_save():
-            e.accept()
-        else:
-            e.ignore()
+        for v in list(self.viewers):
+            if not self.maybe_save(v):
+                e.ignore()
+                return
+        e.accept()
 
 
 class MargoApp(QApplication):

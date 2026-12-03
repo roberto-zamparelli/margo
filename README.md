@@ -33,6 +33,10 @@ Acrobat and other PDF readers.
 - **Text selection and copy**, with line breaks and hyphenation undone.
 - **Links**: citations, cross-references and URLs; **back/forward** history.
 - **Automatic reload** when the PDF changes on disk — handy while writing LaTeX.
+- **Several documents** open at once, each with its own annotations and undo; switch
+  from the Window menu or with Ctrl+Tab. Recent files in File › Open Recent.
+- **Printing**, with the annotations; **Save Clean Copy** (File menu) saves a copy
+  without comments, marks and/or drawings.
 - **Facing pages**, **presentation mode** (F5), zoom with percentage, page counter.
 - Unlimited **undo** (Ctrl+Z).
 
@@ -123,7 +127,10 @@ This should also work on Windows and macOS, where it has not been tested yet.
 | Ctrl+wheel, Ctrl++ / Ctrl+-, Ctrl+0 | Zoom, fit width |
 | F | Facing pages |
 | F5 | Presentation mode (Esc leaves) |
+| Ctrl+O, Ctrl+W | Open (each document in its own view), close |
+| Ctrl+Tab, Ctrl+Shift+Tab | Next / previous open document (also in the Window menu) |
 | Ctrl+S, Ctrl+Shift+S | Save into the PDF, save as |
+| Ctrl+P | Print (annotations included) |
 | F1 | Quick reference inside the program |
 
 ## How annotations are stored
