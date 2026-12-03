@@ -11,11 +11,14 @@
 Margo - a PDF viewer / annotator for scientific papers
 
 TOOLS (top toolbar row; the second row shows the options of the current tool)
-  V  View      drag to move the page; click a link to follow it. Click an
+  View mode (no tool selected; V, Esc, or click the active tool again):
+               drag to move the page; click a link to follow it. Click an
                annotation to select it (Del deletes it, a comment can be
                dragged elsewhere); double-click a comment to edit it.
   S  Select    drag over the text, then Ctrl+C to copy it. Right-click the
                selection to copy, highlight, underline or strike it out.
+               Rectangle mode (second row, or Ctrl+drag): only the text inside
+               the rectangle, row by row, cells separated by tabs (tables).
   C  Comment   drag a rectangle and type: the text fills only the white parts
                of the rectangle, column by column, and shrinks when needed.
                Click on a word first to get a comment with a box and an arrow
@@ -53,7 +56,7 @@ FILES AND DOCUMENTS (File, View, Window and Help menus)
 import sys
 import os
 
-VERSION = "0.14"
+VERSION = "0.15"
 REPO_URL = "https://github.com/roberto-zamparelli/margo"
 import json
 import math
@@ -839,6 +842,58 @@ class PageText:
                 out.append((ids[0], ids[-1]))
         return out
 
+    def rect_select(self, rect):
+        """Characters whose center lies inside rect, arranged in rows: returns
+        (text, row_rects). Cells far apart in a row are separated by a tab, so
+        a table pasted into a spreadsheet keeps its columns."""
+        if not len(self.keys):
+            return "", []
+        a = self.arr
+        cx, cy = (a[:, 0] + a[:, 2]) / 2, (a[:, 1] + a[:, 3]) / 2
+        idx = np.flatnonzero((cx >= rect.x0) & (cx <= rect.x1) & (cy >= rect.y0) & (cy <= rect.y1))
+        if not len(idx):
+            return "", []
+        idx = idx[np.argsort(cy[idx], kind="stable")]
+        rows, cur, cur_y = [], [], None
+        for n in idx:
+            h = max(1.0, a[n, 3] - a[n, 1])
+            if cur and abs(cy[n] - cur_y) > 0.5 * h:
+                rows.append(cur)
+                cur = []
+            if not cur:
+                cur_y = cy[n]
+            cur.append(n)
+        rows.append(cur)
+        lines, rects = [], []
+        for row in rows:
+            row = sorted(row, key=lambda n: a[n, 0])
+            out, prev = [], None
+            seg = None
+            for n in row:
+                ch = self.chars[n]
+                h = max(1.0, a[n, 3] - a[n, 1])
+                if prev is not None:
+                    gap = a[n, 0] - a[prev, 2]
+                    if gap > max(2.0, 0.9 * h):                 # a different cell
+                        out.append("\t")
+                        rects.append(seg)
+                        seg = None
+                    elif gap > 0.12 * h and out and not out[-1].isspace() and not ch.isspace():
+                        out.append(" ")
+                if ch.isspace() and (not out or out[-1].isspace()):
+                    prev = n
+                    continue
+                out.append(ch)
+                r = fitz.Rect(*a[n].tolist())
+                seg = r if seg is None else seg | r
+                prev = n
+            if seg is not None:
+                rects.append(seg)
+            line = re.sub(r"[ ]*\t[ \t]*", "\t", "".join(out)).strip()
+            if line:
+                lines.append(line)
+        return "\n".join(lines), [r for r in rects if r is not None and r.width > 0]
+
     def text(self, i, j):
         """The text of characters i..j, joining lines (and undoing hyphenation)."""
         if i > j:
@@ -1004,7 +1059,8 @@ class Viewer(QScrollArea):
         self.find_hits = []              # [(pno, Rect)] matches of the text search
         self.find_cur = -1
         self.find_query = ""
-        self.text_sel = None             # (pno, i, j, rects) selected page text
+        self.text_sel = None             # (pno, i, j, rects, text or None) selected text
+        self.sel_rect_mode = False       # Select tool: rectangle instead of text flow
         self.sel_annot = None            # (pno, xref, rect) selected annotation
         self.pending_anchor = None       # (pno, QPointF, current mouse QPointF)
 
@@ -1566,6 +1622,14 @@ class Viewer(QScrollArea):
                             up = not up
                         if len(pts) > 1:
                             p.drawPolyline(QPolygonF(pts))
+            elif d["kind"] == "rsel":
+                p.setPen(QPen(QColor(60, 120, 255), 1, Qt.DashLine))
+                p.setBrush(Qt.NoBrush)
+                p.drawRect(QRectF(d["p0"] * z, d["p1"] * z).normalized())
+                p.setPen(Qt.NoPen)
+                p.setBrush(QColor(60, 120, 255, 80))
+                for r in d["rects"]:
+                    p.drawRect(QRectF(r.x0 * z, r.y0 * z, r.width * z, r.height * z))
             elif d["kind"] in ("hl", "tsel"):
                 if d["kind"] == "hl":
                     c = QColor.fromRgbF(*lighter(HIGHLIGHT_COLORS[self.hl_color][1]))
@@ -1674,7 +1738,7 @@ class Viewer(QScrollArea):
         self.tool = tool
         for w in self.pages:
             w.setCursor(self.CURSORS[tool])
-        self.win.tool_actions[tool].setChecked(True)
+        self.win.show_tool(tool)
         self.win.sync_options()
         self.status(self.HINTS[tool])
 
@@ -1792,6 +1856,8 @@ class Viewer(QScrollArea):
                 w.setCursor(Qt.ClosedHandCursor)
         elif t == "comment":
             self.drag = {"kind": "rect", "pno": pno, "p0": pt, "p1": pt}
+        elif t == "select" and (self.sel_rect_mode or e.modifiers() & Qt.ControlModifier):
+            self.drag = {"kind": "rsel", "pno": pno, "p0": pt, "p1": pt, "rects": [], "text": ""}
         elif t in ("highlight", "select"):
             txt = self.page_text(pno)
             i = txt.nearest(pt.x(), pt.y())
@@ -1848,6 +1914,11 @@ class Viewer(QScrollArea):
             d["dx"], d["dy"] = pt.x() - d["start"].x(), pt.y() - d["start"].y()
         if k == "rect":
             d["p1"] = pt
+        elif k == "rsel":
+            d["p1"] = pt
+            r = fitz.Rect(d["p0"].x(), d["p0"].y(), pt.x(), pt.y())
+            r.normalize()
+            d["text"], d["rects"] = self.page_text(pno).rect_select(r)
         elif k in ("hl", "tsel"):
             txt = self.page_text(pno)
             j = txt.nearest(pt.x(), pt.y())
@@ -1919,9 +1990,16 @@ class Viewer(QScrollArea):
                 self.push_undo(pno, remove=[xref])
         elif k == "tsel":
             if d["rects"]:
-                self.text_sel = (pno, d["i"], d["j"], d["rects"])
+                self.text_sel = (pno, d["i"], d["j"], d["rects"], None)
                 QGuiApplication.clipboard().setText(self.selected_text(), QClipboard.Selection)
                 self.status("Selected. Ctrl+C copies; right-click for more.")
+        elif k == "rsel":
+            if d.get("text"):
+                self.text_sel = (pno, -1, -1, d["rects"], d["text"])
+                QGuiApplication.clipboard().setText(d["text"], QClipboard.Selection)
+                nrows = d["text"].count("\n") + 1
+                self.status("Selected %d row%s. Ctrl+C copies (cells separated by tabs)."
+                            % (nrows, "" if nrows == 1 else "s"))
         elif k == "ink":
             pts = [(q.x(), q.y()) for q in d["pts"]]
             if d["straight"]:
@@ -2056,8 +2134,8 @@ class Viewer(QScrollArea):
             self.pages[pno].update()
 
     def selected_text(self):
-        pno, i, j, _ = self.text_sel
-        return self.page_text(pno).text(i, j)
+        pno, i, j, _, text = self.text_sel
+        return text if text is not None else self.page_text(pno).text(i, j)
 
     def copy_selection(self):
         if self.text_sel:
@@ -2075,7 +2153,7 @@ class Viewer(QScrollArea):
             self.copy_selection()
         elif chosen in acts:
             st = acts[chosen]
-            pno, _, _, rects = self.text_sel
+            pno, _, _, rects, _ = self.text_sel
             xref = write_highlight(self.doc[pno], rects, HIGHLIGHT_COLORS[self.colors[st]][1], st)
             self.clear_text_sel()
             self.push_undo(pno, remove=[xref])
@@ -2221,6 +2299,9 @@ class Viewer(QScrollArea):
                 self.pending_anchor = None
                 self.clear_text_sel()
                 self.status(self.HINTS[self.tool])
+                return True
+            if e.key() == Qt.Key_Escape and self.tool != "view":
+                self.set_tool("view")                # back to plain viewing
                 return True
             if e.matches(QKeySequence.Copy) and self.text_sel:
                 self.copy_selection()
@@ -2565,7 +2646,8 @@ MARK_STYLES = [("highlight", "Highlight", "H"), ("underline", "Underline", "U"),
                ("strikeout", "Strike out", "X"), ("squiggly", "Wavy underline", "W")]
 OPTION_HINTS = {
     "view": "Drag to move · click links · click an annotation to select it (Del deletes)",
-    "select": "Drag over text, then Ctrl+C · right-click the selection for more",
+    "select": "Drag over text, then Ctrl+C · Rectangle: only the text inside it (table "
+              "columns; also Ctrl+drag) · right-click the selection for more",
     "comment": "Drag a rectangle and type · click a word first for an arrow · "
                "click a comment to select / move / delete it · right-click: Mark tool",
     "highlight": "Right-click: back to Comment",
@@ -2686,8 +2768,8 @@ class MainWindow(QMainWindow):
         tb.addSeparator()
         group = QActionGroup(self)
         self.tool_actions = {}
-        for tool, key, label in (("view", "V", "View"), ("select", "S", "Select"),
-                                 ("comment", "C", "Comment"),
+        group.setExclusionPolicy(QActionGroup.ExclusionPolicy.ExclusiveOptional)
+        for tool, key, label in (("select", "S", "Select"), ("comment", "C", "Comment"),
                                  ("highlight", None, "Mark"), ("draw", "D", "Draw")):
             a = QAction(label, self, checkable=True)
             if key:
@@ -2695,11 +2777,11 @@ class MainWindow(QMainWindow):
                 a.setToolTip("<b>%s (%s)</b><br>%s" % (label, key, TOOL_HELP[tool]))
             else:
                 a.setToolTip("<b>%s</b><br>%s" % (label, TOOL_HELP[tool]))
-            a.triggered.connect(lambda _=False, t=tool: V().set_tool(t))
+            a.triggered.connect(lambda on=False, t=tool: V().set_tool(t if on else "view"))
             group.addAction(a)
             tb.addAction(a)
             self.tool_actions[tool] = a
-        self.tool_actions["view"].setChecked(True)
+        action("View mode", ["V"], lambda: V().set_tool("view"))
         tb.addSeparator()
         action("Undo", ["Ctrl+Z"], lambda: V().undo_last(), bar=tb)
         tb.addSeparator()
@@ -2736,6 +2818,19 @@ class MainWindow(QMainWindow):
         self.addToolBarBreak()
         ob = self.addToolBar("Options")
         ob.setMovable(False)
+        self.selmode_actions = {}
+        mgroup = QActionGroup(self)
+        for mode, label, tip in (
+                ("flow", "Text", "Select running text, line by line"),
+                ("rect", "Rectangle", "Select only the text inside a rectangle "
+                                      "(table columns); also Ctrl+drag")):
+            a = QAction(label, self, checkable=True)
+            a.setToolTip(tip)
+            a.triggered.connect(lambda _=False, m=mode: self.set_sel_mode(m))
+            mgroup.addAction(a)
+            ob.addAction(a)
+            self.selmode_actions[mode] = a
+        self.selmode_sep = ob.addSeparator()
         self.style_actions = {}
         sgroup = QActionGroup(self)
         for st, label, key in MARK_STYLES:
@@ -3039,10 +3134,23 @@ class MainWindow(QMainWindow):
             self.viewer.status("Comment updated.")
             self.refresh_comments(keep=new)
 
+    def set_sel_mode(self, mode):
+        self.viewer.sel_rect_mode = (mode == "rect")
+        self.sync_options()
+
+    def show_tool(self, tool):
+        """Check the toolbar button of the tool (none in view mode)."""
+        for t, a in self.tool_actions.items():
+            a.setChecked(t == tool)
+
     def sync_options(self):
         """Show the second toolbar row's options for the current tool."""
         v = self.viewer
         t = v.tool
+        for mode, a in self.selmode_actions.items():
+            a.setVisible(t == "select")
+            a.setChecked((mode == "rect") == v.sel_rect_mode)
+        self.selmode_sep.setVisible(t == "select")
         for st, a in self.style_actions.items():
             a.setVisible(t == "highlight")
             a.setChecked(st == v.mark_style)
@@ -3098,11 +3206,12 @@ class MainWindow(QMainWindow):
             old.clear_text_sel()
             # the tools are the same for all documents
             v.tool, v.mark_style, v.colors = old.tool, old.mark_style, dict(old.colors)
+            v.sel_rect_mode = old.sel_rect_mode
         self._viewer = v
         self.stack.setCurrentWidget(v)
         if not sync:
             return
-        self.tool_actions[v.tool].setChecked(True)
+        self.show_tool(v.tool)
         for w in v.pages:
             w.setCursor(v.CURSORS[v.tool])
         self.act_facing.setChecked(v.facing)

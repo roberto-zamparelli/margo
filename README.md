@@ -30,7 +30,8 @@ Acrobat and other PDF readers.
   from the list or jump to it.
 - **Text search** (Ctrl+F) with match case and whole words; finds phrases and
   hyphenated words across line breaks.
-- **Text selection and copy**, with line breaks and hyphenation undone.
+- **Text selection and copy**, with line breaks and hyphenation undone; **rectangular
+  selection** for table columns (rows become lines, cells are separated by tabs).
 - **Links**: citations, cross-references and URLs; **back/forward** history.
 - **Automatic reload** when the PDF changes on disk — handy while writing LaTeX.
 - **Several documents** open at once, each with its own annotations and undo; switch
@@ -113,7 +114,8 @@ This should also work on Windows and macOS, where it has not been tested yet.
 
 | Key | Action |
 |---|---|
-| V / S / C / D | View, Select, Comment, Draw tools |
+| S / C / D | Select, Comment, Draw tools (V, Esc or clicking the active tool again: back to plain viewing) |
+| Ctrl+drag (Select) | Rectangular selection: only the text inside, e.g. table columns |
 | H / U / X / W | Mark tool: highlight, underline, strike out, wavy underline |
 | 1–6 | Color for marks and drawing |
 | Right-click on empty space | Comment ↔ Mark; in Draw: next color |
