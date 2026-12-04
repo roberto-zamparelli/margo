@@ -1969,20 +1969,26 @@ class Viewer(QScrollArea):
             r = fitz.Rect(d["p0"].x(), d["p0"].y(), d["p1"].x(), d["p1"].y())
             r.normalize()
             r &= page.rect
-            pa, self.pending_anchor = self.pending_anchor, None
+            pa = self.pending_anchor
             anchor = pa[1] if pa and pa[0] == pno else None
-            if r.width >= 15 and r.height >= 6:
+            # a "click" tolerates a little hand movement: under 8 screen pixels
+            click = max(r.width, r.height) * self.zoom < 8
+            if not click and r.width >= 15 and r.height >= 6:
+                self.pending_anchor = None
                 if anchor is not None and r.contains(fitz.Point(anchor.x(), anchor.y())):
                     anchor = None
                 self.start_comment(pno, r, anchor=anchor)
-            elif r.width < 3 and r.height < 3:          # a click
-                if anchor is None and self.on_text(pno, d["p0"]):   # point for an arrow
-                    self.pending_anchor = (pno, d["p0"], d["p0"])
-                    self.status("Now drag the rectangle for the comment "
-                                "(Esc or a click elsewhere cancels the arrow).")
-                elif anchor is None:
-                    self.status("Click on the text to point an arrow at it, or drag "
-                                "a rectangle for a simple comment.")
+            elif click and self.on_text(pno, d["p0"]):    # (new) point for an arrow
+                self.pending_anchor = (pno, d["p0"], d["p0"])
+                self.status("Now drag the rectangle for the comment (Esc cancels the arrow).")
+            elif anchor is not None:                      # keep the arrow point waiting
+                self.status("Drag a rectangle (a bit larger) for the comment; "
+                            "Esc cancels the arrow.")
+            elif click:
+                self.status("Click on the text to point an arrow at it, or drag "
+                            "a rectangle for a simple comment.")
+            else:
+                self.status("The rectangle is too small for a comment.")
         elif k == "hl":
             if d["rects"]:
                 xref = write_highlight(page, d["rects"], HIGHLIGHT_COLORS[self.hl_color][1],
