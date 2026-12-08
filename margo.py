@@ -973,6 +973,7 @@ class PageWidget(QWidget):
         self.viewer, self.pno = viewer, pno
         self.setFocusPolicy(Qt.ClickFocus)
         self.setMouseTracking(True)       # for link hovering
+        self.setAttribute(Qt.WA_InputMethodEnabled, True)
 
     def paintEvent(self, ev):
         p = QPainter(self)
@@ -991,6 +992,30 @@ class PageWidget(QWidget):
     def keyPressEvent(self, e):
         if not self.viewer.key_press(e):
             super().keyPressEvent(e)
+
+    def inputMethodEvent(self, e):
+        """Letters composed by the keyboard system (e.g. è typed with a dead key
+        on macOS) arrive here instead of as key presses."""
+        v = self.viewer
+        t = e.commitString()
+        if v.session is not None and t:
+            if all(encodable(c) for c in t):
+                v.insert(t)
+            else:
+                QApplication.beep()
+                v.status("That character is not supported yet.")
+        e.accept()
+
+    def inputMethodQuery(self, query):
+        v = self.viewer
+        s = v.session
+        if query == Qt.ImEnabled:
+            return s is not None
+        if query == Qt.ImCursorRectangle and s is not None and s.carets:
+            cx, cb = s.carets[min(s.cur, len(s.carets) - 1)]
+            z, fs = v.zoom, (s.layout.fs if s.layout else 9)
+            return QRectF(cx * z, (cb - fs) * z, 1, fs * 1.2 * z).toRect()
+        return super().inputMethodQuery(query)
 
     def mousePressEvent(self, e):
         self.viewer.mouse_press(self.pno, e)
@@ -1715,12 +1740,20 @@ class Viewer(QScrollArea):
             f = QFont(preview_family())
             f.setHintingPreference(QFont.PreferNoHinting)
             f.setKerning(False)
+            f.setStyleStrategy(QFont.PreferQuality)
             f.setPointSizeF(lay.fs * 72.0 / self.pages[pno].logicalDpiY())
             p.setFont(f)
             c = QColor.fromRgbF(*COMMENT_COLOR)
             p.setPen(c)
+            # each character exactly where the PDF will put it, so the preview
+            # and the cursor agree even if Qt's font differs slightly (macOS,
+            # font substitution, ligatures)
             for x, b, t in lay.lines + lay.marks:
-                p.drawText(QPointF(x, b), t)
+                cx = x
+                for ch in t:
+                    if not ch.isspace():
+                        p.drawText(QPointF(cx, b), ch)
+                    cx += HELV.text_length(ch, fontsize=lay.fs)
             if s.carets:
                 cx, cb = s.carets[min(s.cur, len(s.carets) - 1)]
                 p.setPen(QPen(c, 0.6))
@@ -1824,7 +1857,7 @@ class Viewer(QScrollArea):
                 elif s.anchor is None:
                     s.anchor = s.cur
                 self.move_cursor(c)
-                self.drag = {"kind": "csel", "pno": pno}
+                self.drag = {"kind": "csel", "pno": pno, "start": e.globalPosition()}
                 return
             self.commit_comment()
         if e.modifiers() & Qt.ControlModifier:
@@ -1959,8 +1992,10 @@ class Viewer(QScrollArea):
                 self.follow(d["link"])
         elif k == "csel":
             s = self.session
-            if s and s.anchor == s.cur:
-                s.anchor = None
+            moved = (e.globalPosition() - d["start"]).manhattanLength()
+            if s and (s.anchor == s.cur or moved < 4):   # a click, not a drag:
+                s.anchor = None                           # no accidental selection
+                self.pages[pno].update()
         elif k == "move":
             if abs(d["dx"]) + abs(d["dy"]) > 1.0:
                 self.move_comment(pno, d["xref"], d["dx"], d["dy"])
