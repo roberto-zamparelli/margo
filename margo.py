@@ -46,7 +46,9 @@ FILES AND DOCUMENTS (File, View, Window and Help menus)
   Ctrl+O open (several files at once are fine: each gets its own view),
   Ctrl+W close, Ctrl+S save annotations into the PDF, Ctrl+Shift+S save as,
   Ctrl+P print (annotations included), Ctrl+Z undo. File > Save Clean Copy
-  saves a copy without comments, marks and/or drawings. With two or more documents
+  saves a copy without comments, marks and/or drawings. Digitally signed PDFs
+  show a green strip with the signer, date and reason (File > Digital
+  Signatures for details; the signature is shown, not verified). With two or more documents
   open, the Window menu lists them; Ctrl+Tab / Ctrl+Shift+Tab switch between
   them. The PDF is reloaded automatically when it changes on disk
   (e.g. after a LaTeX run). Annotations are standard PDF annotations,
@@ -56,7 +58,7 @@ FILES AND DOCUMENTS (File, View, Window and Help menus)
 import sys
 import os
 
-VERSION = "0.15"
+VERSION = "0.16"
 REPO_URL = "https://github.com/roberto-zamparelli/margo"
 import json
 import math
@@ -82,7 +84,7 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QScrollArea,
                                QInputDialog, QLabel, QToolButton, QSizePolicy, QDockWidget,
                                QLineEdit, QListWidget, QListWidgetItem, QPlainTextEdit,
                                QPushButton, QToolBar, QStackedWidget, QProgressDialog,
-                               QDialog, QDialogButtonBox, QCheckBox)
+                               QDialog, QDialogButtonBox, QCheckBox, QFrame, QHBoxLayout)
 from PySide6.QtPrintSupport import QPrinter, QPrintDialog, QAbstractPrintDialog
 
 # ---------------------------------------------------------------- settings
@@ -648,6 +650,118 @@ def write_line(page, p1, p2, color=INK_COLOR, width=INK_WIDTH):
     return annot.xref
 
 
+# ======================================================== digital signatures
+SIG_KINDS = {"/adbe.pkcs7.detached": "PKCS#7", "/adbe.pkcs7.sha1": "PKCS#7 (SHA-1)",
+             "/adbe.x509.rsa_sha1": "X.509 (RSA-SHA1)", "/ETSI.CAdES.detached": "PAdES",
+             "/ETSI.RFC3161": "document timestamp"}
+
+
+def _pdf_date(s):
+    """'D:20261203101500+01'00'' -> '3 Dec 2026, 10:15'."""
+    m = re.match(r"D?:?(\d{4})(\d{2})?(\d{2})?(\d{2})?(\d{2})?", s or "")
+    if not m:
+        return s or ""
+    y, mo, d, h, mi = [int(g) if g else None for g in m.groups()]
+    months = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
+    out = "%s %s %d" % (d or "", months[(mo or 1) - 1], y) if mo else str(y)
+    if h is not None:
+        out += ", %02d:%02d" % (h, mi or 0)
+    return out.strip()
+
+
+def _signer_from_certificate(data, byterange):
+    """Signer's name from the certificate inside the signature (needs the
+    'cryptography' library; returns '' if it is not available)."""
+    try:
+        from cryptography.hazmat.primitives.serialization import pkcs7
+        from cryptography.x509.oid import NameOID
+        seg = data[byterange[1]:byterange[2]].strip().strip(b"<>")
+        raw = bytes.fromhex(seg.decode("ascii")).rstrip(b"\x00")
+        certs = pkcs7.load_der_pkcs7_certificates(raw)
+        for c in certs:          # the signer's certificate is normally not a CA
+            cn = c.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
+            if cn:
+                return cn[0].value
+    except Exception:
+        pass
+    return ""
+
+
+def read_signatures(doc, path):
+    """What the digital signatures of a PDF state (not verified):
+    [{name, date, reason, location, kind, page, rect, field, covers_all, certified}]."""
+    try:
+        if doc.get_sigflags() < 1:
+            return []
+    except Exception:
+        return []
+    data = b""
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except OSError:
+        pass
+    size = len(data)
+
+    def get(x, key):
+        try:
+            k = doc.xref_get_key(x, key)
+        except Exception:
+            return ""
+        return k[1] if k[0] not in ("null",) else ""
+
+    def info(vx, pno, rect, field):
+        br = [int(n) for n in re.findall(r"\d+", get(vx, "ByteRange"))]
+        end = br[2] + br[3] if len(br) == 4 else 0
+        name = get(vx, "Name")
+        if not name and len(br) == 4 and data:
+            name = _signer_from_certificate(data, br)
+        ref = get(vx, "Reference")
+        for n in re.findall(r"(\d+) 0 R", ref):
+            try:
+                ref += doc.xref_object(int(n))
+            except Exception:
+                pass
+        certified = None
+        if "/DocMDP" in ref:
+            m = re.search(r"/P\s+(\d)", ref)
+            certified = int(m.group(1)) if m else 2
+        return {"name": name, "date": _pdf_date(get(vx, "M")),
+                "reason": get(vx, "Reason"), "location": get(vx, "Location"),
+                "contact": get(vx, "ContactInfo"),
+                "kind": SIG_KINDS.get(get(vx, "SubFilter"), get(vx, "SubFilter").lstrip("/")),
+                "page": pno, "rect": rect, "field": field,
+                "covers_all": bool(end and size and end >= size),
+                "changed_after": bool(end and size and size > end),
+                "certified": certified}
+
+    sigs, seen = [], set()
+    for page in doc:
+        for w in page.widgets(types=[fitz.PDF_WIDGET_TYPE_SIGNATURE]):
+            try:
+                k = doc.xref_get_key(w.xref, "V")
+            except Exception:
+                continue
+            if k[0] != "xref":                # an empty field, not signed
+                continue
+            vx = int(k[1].split()[0])
+            if vx not in seen:
+                seen.add(vx)
+                r = fitz.Rect(w.rect)
+                sigs.append(info(vx, page.number, r if not r.is_empty else None, w.field_name))
+    for x in range(1, doc.xref_length()):   # signatures whose field is on no page
+        if x in seen:
+            continue
+        try:
+            t = doc.xref_get_key(x, "Type")
+        except Exception:
+            continue
+        if t in (("name", "/Sig"), ("name", "/DocTimeStamp")) and get(x, "ByteRange"):
+            seen.add(x)
+            sigs.append(info(x, None, None, ""))
+    return sigs
+
+
 def _pkg_version(name, module=None):
     """Version of an installed library, whatever the library exposes."""
     try:
@@ -1081,6 +1195,8 @@ class Viewer(QScrollArea):
         self.hover_link = False
         self._slider_from = None
         self.presentation = None
+        self.signatures = []             # what the PDF's digital signatures state
+        self.sig_warned = False
         self.find_hits = []              # [(pno, Rect)] matches of the text search
         self.find_cur = -1
         self.find_query = ""
@@ -1158,6 +1274,11 @@ class Viewer(QScrollArea):
         if self.doc is not None:
             self.doc.close()
         self.doc, self.path = doc, os.path.abspath(path)
+        try:
+            self.signatures = read_signatures(doc, self.path)
+        except Exception:
+            self.signatures = []
+        self.sig_warned = False
         self.stamp, self.pending = self.file_stamp(), None
         self.session = self.drag = None
         self.text_sel = self.pending_anchor = self.sel_annot = None
@@ -1673,6 +1794,12 @@ class Viewer(QScrollArea):
                     p.drawLine(d["pts"][0] * z, d["end"] * z)
                 else:
                     p.drawPolyline(QPolygonF([q * z for q in d["pts"]]))
+        for sg in self.signatures:                 # visible signature fields
+            if sg["page"] == pno and sg["rect"] is not None:
+                r = sg["rect"]
+                p.setPen(QPen(QColor(30, 140, 70), 1.2, Qt.DashLine))
+                p.setBrush(Qt.NoBrush)
+                p.drawRect(QRectF(r.x0 * z - 2, r.y0 * z - 2, r.width * z + 4, r.height * z + 4))
         if self.find_hits:
             p.setPen(Qt.NoPen)
             for i, (hp, rects) in enumerate(self.find_hits):
@@ -2471,9 +2598,36 @@ class Viewer(QScrollArea):
         self.refresh(s.pno)
 
     # ---------------------------------------------------- saving
+    def signature_warning(self, rewrite):
+        """Ask before an operation that would affect the digital signatures.
+        rewrite: the file will be written anew (signatures become invalid)."""
+        if not self.signatures:
+            return True
+        cert = [sg for sg in self.signatures if sg["certified"] == 1]
+        if rewrite:
+            msg = ("This PDF is digitally signed. Writing it anew will make the "
+                   "signature(s) invalid.\n\nContinue?")
+        elif cert:
+            msg = ("This PDF is certified by its author with \"no changes allowed\". "
+                   "Adding annotations will make PDF readers report it as modified "
+                   "after signing.\n\nSave anyway?")
+        elif not self.sig_warned:
+            msg = ("This PDF is digitally signed. Your annotations will be added after "
+                   "the signature, which stays valid; some PDF readers will however "
+                   "note that the document was modified after signing.\n\nSave?")
+        else:
+            return True
+        ans = QMessageBox.question(self.win, "Signed document", msg)
+        if ans == QMessageBox.Yes:
+            self.sig_warned = True
+            return True
+        return False
+
     def save(self):
         self.commit_comment()
         if not self.doc:
+            return
+        if not self.signature_warning(rewrite=not self.doc.can_save_incrementally()):
             return
         try:
             if self.doc.can_save_incrementally():
@@ -2488,6 +2642,13 @@ class Viewer(QScrollArea):
             return
         self.stamp, self.pending = self.file_stamp(), None
         self.saved_len = len(self.undo)
+        if self.signatures:
+            try:
+                self.signatures = read_signatures(self.doc, self.path)
+            except Exception:
+                pass
+            if self.win.viewer is self:
+                self.win.update_sig_bar()
         self.changed()
         self.status("Saved.")
 
@@ -2505,6 +2666,13 @@ class Viewer(QScrollArea):
         if os.path.abspath(new) == self.path:
             self.save()
             return
+        if self.signatures:
+            ans = QMessageBox.question(
+                self.win, "Signed document",
+                "This PDF is digitally signed: in the new copy the signature(s) will no "
+                "longer be valid. The original file is not affected.\n\nContinue?")
+            if ans != QMessageBox.Yes:
+                return
         try:
             self.doc.save(new, garbage=1, deflate=True)
         except Exception as ex:
@@ -2733,7 +2901,31 @@ class MainWindow(QMainWindow):
         super().__init__()
         # one Viewer per open document, stacked; self.viewer is the visible one
         self.stack = QStackedWidget()
-        self.setCentralWidget(self.stack)
+        central = QWidget()
+        cl = QVBoxLayout(central)
+        cl.setContentsMargins(0, 0, 0, 0)
+        cl.setSpacing(0)
+        self.sig_bar = QFrame()
+        self.sig_bar.setStyleSheet("QFrame { background: #e8f3ea; border-bottom: 1px solid #b9d8c0; }"
+                                   "QLabel { color: #1f4d2b; border: none; }")
+        sl = QHBoxLayout(self.sig_bar)
+        sl.setContentsMargins(10, 4, 6, 4)
+        self.sig_label = QLabel()
+        self.sig_label.setTextFormat(Qt.RichText)
+        sl.addWidget(self.sig_label, 1)
+        b = QPushButton("Details…")
+        b.clicked.connect(self.show_signatures)
+        sl.addWidget(b)
+        b = QToolButton()
+        b.setText("✕")
+        b.setAutoRaise(True)
+        b.setToolTip("Hide this message")
+        b.clicked.connect(self.hide_sig_bar)
+        sl.addWidget(b)
+        self.sig_bar.hide()
+        cl.addWidget(self.sig_bar)
+        cl.addWidget(self.stack, 1)
+        self.setCentralWidget(central)
         self.viewers = []
         self._viewer = None
         self.switch_to(self.new_viewer(), sync=False)
@@ -2770,6 +2962,7 @@ class MainWindow(QMainWindow):
                tip="Save a copy without comments, marks and/or drawings")
         fm.addSeparator()
         action("&Print…", ["Ctrl+P"], self.print_document, menu=fm)
+        action("Digital Si&gnatures…", [], self.show_signatures, menu=fm)
         fm.addSeparator()
         action("&Quit", ["Ctrl+Q"], self.close, menu=fm)
 
@@ -3265,8 +3458,75 @@ class MainWindow(QMainWindow):
         if hasattr(self, "f_count"):
             self.f_count.setText("")
         self.rebuild_window_menu()
+        self.update_sig_bar()
         if v.pages:
             v.pages[v.current_page()].setFocus()
+
+    # ---------------------------------------------------- signatures
+    def update_sig_bar(self):
+        v = self.viewer
+        sigs = v.signatures if v is not None else []
+        if not sigs or getattr(v, "sig_bar_hidden", False):
+            self.sig_bar.hide()
+            return
+        last = sigs[-1]
+        who = last["name"] or "an unnamed signer"
+        if len(sigs) == 1:
+            text = "Digitally signed by <b>%s</b>" % who
+        else:
+            text = "Digitally signed (%d signatures; the last by <b>%s</b>)" % (len(sigs), who)
+        if last["date"]:
+            text += " on %s" % last["date"]
+        if last["reason"]:
+            text += " — %s" % last["reason"]
+        if any(sg["certified"] == 1 for sg in sigs):
+            text += " · certified: no changes allowed"
+        if last["changed_after"]:
+            text += " · the file has been changed since"
+        text += " <span style='color:#5f7f66'>(not verified)</span>"
+        self.sig_label.setText(text)
+        self.sig_bar.show()
+
+    def hide_sig_bar(self):
+        self.viewer.sig_bar_hidden = True
+        self.sig_bar.hide()
+
+    def show_signatures(self):
+        v = self.viewer
+        if not v.signatures:
+            QMessageBox.information(self, "Signatures", "This document is not digitally signed.")
+            return
+        esc = lambda t: (t or "").replace("&", "&amp;").replace("<", "&lt;")
+        parts = []
+        for i, sg in enumerate(v.signatures, 1):
+            rows = [("Signed by", sg["name"] or "(not stated; it is in the certificate)"),
+                    ("Date", sg["date"]), ("Reason", sg["reason"]),
+                    ("Location", sg["location"]), ("Contact", sg["contact"]),
+                    ("Type", sg["kind"]),
+                    ("Where", ("page %d" % (sg["page"] + 1)) if sg["page"] is not None
+                     and sg["rect"] is not None else "not visible on the pages")]
+            if sg["certified"] is not None:
+                rows.append(("Certification", {1: "no changes allowed",
+                                               2: "form filling and signing allowed",
+                                               3: "form filling, signing and annotations allowed"}
+                             .get(sg["certified"], "yes")))
+            if sg["covers_all"]:
+                rows.append(("Coverage", "the whole file as it is now"))
+            elif sg["changed_after"]:
+                rows.append(("Coverage", "the file has been changed after this signature "
+                                         "(e.g. annotations or later signatures added)"))
+            parts.append("<p><b>Signature %d</b>%s</p><table>%s</table>" % (
+                i, (" — field “%s”" % esc(sg["field"])) if sg["field"] else "",
+                "".join("<tr><td style='padding-right:12px;color:#666'>%s</td><td>%s</td></tr>"
+                        % (k, esc(val)) for k, val in rows if val)))
+        box = QMessageBox(self)
+        box.setWindowTitle("Digital signatures — %s" % os.path.basename(v.path))
+        box.setTextFormat(Qt.RichText)
+        box.setText("".join(parts) +
+                    "<p style='color:#666'>These are the details stated in the signature(s). "
+                    "Margo does not yet check whether a signature is genuine and the "
+                    "document unchanged; use a PDF reader that verifies signatures for that.</p>")
+        box.exec()
 
     def open_viewers(self):
         return [v for v in self.viewers if v.doc is not None]
@@ -3311,6 +3571,7 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Cannot open", "%s\n\n%s" % (path, ex))
             return
         self.switch_to(v)
+        self.update_sig_bar()
         self.add_recent(ap)
         opts, self.startup = getattr(self, "startup", None), None
         if opts is not None and v.doc:
@@ -3393,7 +3654,9 @@ class MainWindow(QMainWindow):
             cb.setChecked(True)
             lay.addWidget(cb)
             boxes[key] = cb
-        note = QLabel("Links and form fields are kept. The open document is not changed.")
+        note = QLabel("Links and form fields are kept. The open document is not changed."
+                      + ("\nThis PDF is digitally signed: the signatures will not be valid "
+                         "in the copy." if v.signatures else ""))
         note.setStyleSheet("color: palette(mid)")
         lay.addWidget(note)
         bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)

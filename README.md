@@ -38,6 +38,9 @@ Acrobat and other PDF readers.
   from the Window menu or with Ctrl+Tab. Recent files in File › Open Recent.
 - **Printing**, with the annotations; **Save Clean Copy** (File menu) saves a copy
   without comments, marks and/or drawings.
+- **Digital signatures**: a signed PDF shows who signed it, when and why (as stated in
+  the signature; not yet verified), and Margo warns before anything that would affect
+  the signatures. Annotations are saved after the signature, which stays valid.
 - **Facing pages**, **presentation mode** (F5), zoom with percentage, page counter.
 - Unlimited **undo** (Ctrl+Z).
 
