@@ -11,7 +11,7 @@ fi
 mkdir -p "$DIR" "$HOME/.local/bin" "$HOME/.local/share/applications"
 [ -d "$DIR/venv" ] || python3 -m venv "$DIR/venv"
 "$DIR/venv/bin/pip" install --quiet --upgrade pip
-"$DIR/venv/bin/pip" install --quiet --upgrade pymupdf PySide6 numpy
+"$DIR/venv/bin/pip" install --quiet --upgrade pymupdf PySide6 numpy pyhanko
 cp "$SRC/margo.py" "$DIR/margo.py"
 mkdir -p "$HOME/.local/share/icons/hicolor/scalable/apps"
 ICON="$HOME/.local/share/icons/hicolor/scalable/apps/margo.svg"

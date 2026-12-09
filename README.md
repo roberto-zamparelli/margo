@@ -38,9 +38,11 @@ Acrobat and other PDF readers.
   from the Window menu or with Ctrl+Tab. Recent files in File › Open Recent.
 - **Printing**, with the annotations; **Save Clean Copy** (File menu) saves a copy
   without comments, marks and/or drawings.
-- **Digital signatures**: a signed PDF shows who signed it, when and why (as stated in
-  the signature; not yet verified), and Margo warns before anything that would affect
-  the signatures. Annotations are saved after the signature, which stays valid.
+- **Digital signatures**: a signed PDF shows who signed it, when and why, and Margo
+  checks each signature (with pyHanko): signed content intact, signature matching its
+  certificate, and what changed after signing. Whether the signer's certificate comes
+  from a trusted authority is not checked. Margo warns before anything that would
+  affect the signatures; annotations are saved after the signature, which stays valid.
 - **Facing pages**, **presentation mode** (F5), zoom with percentage, page counter.
 - Unlimited **undo** (Ctrl+Z).
 
@@ -77,7 +79,7 @@ bash install.sh
 ```
 
 The installer works for the current user only (no root needed): it creates a private
-Python environment in `~/.local/share/margo` with PyMuPDF, PySide6 and NumPy, adds a
+Python environment in `~/.local/share/margo` with PyMuPDF, PySide6, NumPy and pyHanko, adds a
 `margo` command and a menu entry with its icon, and registers Margo for PDF files
 (right-click a PDF in your file manager › *Open with* › *Margo*).
 
@@ -164,6 +166,6 @@ Margo is free software, released under the **GNU Affero General Public License,
 version 3 or later** (see `LICENSE`). It is built on
 [PyMuPDF](https://pymupdf.readthedocs.io/) / MuPDF by Artifex (AGPL),
 [Qt](https://www.qt.io/) via [PySide6](https://doc.qt.io/qtforpython-6/) (LGPL) and
-[NumPy](https://numpy.org/) (BSD).
+[NumPy](https://numpy.org/) (BSD) and [pyHanko](https://pyhanko.readthedocs.io/) (MIT).
 
 Vibe-coded by **Roberto Zamparelli** with **Claude Opus 5.5** (Anthropic), 2026.

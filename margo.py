@@ -48,7 +48,9 @@ FILES AND DOCUMENTS (File, View, Window and Help menus)
   Ctrl+P print (annotations included), Ctrl+Z undo. File > Save Clean Copy
   saves a copy without comments, marks and/or drawings. Digitally signed PDFs
   show a green strip with the signer, date and reason (File > Digital
-  Signatures for details; the signature is shown, not verified). With two or more documents
+  Signatures for details). Each signature is checked: content intact,
+  signature matching its certificate, changes after signing (the signer's
+  identity is not checked). With two or more documents
   open, the Window menu lists them; Ctrl+Tab / Ctrl+Shift+Tab switch between
   them. The PDF is reloaded automatically when it changes on disk
   (e.g. after a LaTeX run). Annotations are standard PDF annotations,
@@ -58,7 +60,7 @@ FILES AND DOCUMENTS (File, View, Window and Help menus)
 import sys
 import os
 
-VERSION = "0.16"
+VERSION = "0.17"
 REPO_URL = "https://github.com/roberto-zamparelli/margo"
 import json
 import math
@@ -762,6 +764,81 @@ def read_signatures(doc, path):
     return sigs
 
 
+MOD_LEVELS = {"NONE": "nothing changed since signing",
+              "LTA_UPDATES": "only validation data added since signing",
+              "FORM_FILLING": "only form filling or signatures added since signing",
+              "ANNOTATIONS": "only annotations added since signing",
+              "OTHER": "changed after signing (beyond annotations)"}
+
+
+def verify_signatures(path):
+    """Check every signature of the PDF file with pyHanko: is the signed content
+    intact, does the signature match its certificate, what changed afterwards.
+    Whether the signer's certificate is trusted is NOT checked.
+    Returns a list of dicts (one per signature, in file order), or None if
+    pyHanko is not installed."""
+    try:
+        import logging
+        from pyhanko.pdf_utils.reader import PdfFileReader
+        from pyhanko.sign.validation import validate_pdf_signature, validate_pdf_timestamp
+        from pyhanko_certvalidator import ValidationContext
+    except Exception:
+        return None
+    logging.getLogger("pyhanko").setLevel(logging.CRITICAL)
+    logging.getLogger("pyhanko_certvalidator").setLevel(logging.CRITICAL)
+    out = []
+    with open(path, "rb") as f:
+        reader = PdfFileReader(f, strict=False)
+        vc = ValidationContext(allow_fetching=False)        # no trust check, offline
+        for es in reader.embedded_signatures:
+            res = {"field": es.field_name or "", "error": None}
+            try:
+                if getattr(es, "sig_object_type", None) == "/DocTimeStamp":
+                    st = validate_pdf_timestamp(es, validation_context=vc)
+                else:
+                    st = validate_pdf_signature(es, vc)
+                mod = getattr(st, "modification_level", None)
+                cert = getattr(st, "signing_cert", None)
+                res.update(intact=bool(st.intact), valid=bool(st.valid),
+                           coverage=getattr(getattr(st, "coverage", None), "name", ""),
+                           mod=getattr(mod, "name", None),
+                           docmdp_ok=getattr(st, "docmdp_ok", None),
+                           signer=_cert_name(cert))
+            except Exception as ex:
+                res["error"] = str(ex).split("\n")[0][:200]
+            out.append(res)
+    return out
+
+
+def _cert_name(cert):
+    if cert is None:
+        return ""
+    try:
+        n = cert.subject.native
+        return n.get("common_name") or n.get("organization_name") or cert.subject.human_friendly
+    except Exception:
+        return ""
+
+
+def verdict(v, certified=None):
+    """(level, short text) for one verification result; level is 'ok',
+    'warn' (signature valid, document changed afterwards) or 'bad'."""
+    if v is None:
+        return None, "not verified"
+    if v.get("error"):
+        return "bad", "could not be verified (%s)" % v["error"]
+    if not v.get("intact"):
+        return "bad", "BROKEN: the signed content has been altered"
+    if not v.get("valid"):
+        return "bad", "INVALID: the signature does not match its certificate"
+    if v.get("docmdp_ok") is False and certified is not None:
+        return "bad", "changed in a way the certification does not allow"
+    mod = v.get("mod") or "NONE"
+    if mod == "OTHER":
+        return "warn", "signature valid, but the document was changed after signing"
+    return "ok", "valid; " + MOD_LEVELS.get(mod, "")
+
+
 def _pkg_version(name, module=None):
     """Version of an installed library, whatever the library exposes."""
     try:
@@ -1279,6 +1356,9 @@ class Viewer(QScrollArea):
         except Exception:
             self.signatures = []
         self.sig_warned = False
+        self.verify = None                  # results of verify_signatures (or None)
+        if self.signatures:
+            self.start_verification()
         self.stamp, self.pending = self.file_stamp(), None
         self.session = self.drag = None
         self.text_sel = self.pending_anchor = self.sel_annot = None
@@ -2598,6 +2678,36 @@ class Viewer(QScrollArea):
         self.refresh(s.pno)
 
     # ---------------------------------------------------- saving
+    def start_verification(self):
+        """Verify the signatures in a background thread; the strip updates when done."""
+        import concurrent.futures
+        if not hasattr(Viewer, "_pool"):
+            Viewer._pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        self.verify = "running"
+        fut = Viewer._pool.submit(verify_signatures, self.path)
+        timer = QTimer(self)
+
+        def poll():
+            if not fut.done():
+                return
+            timer.stop()
+            try:
+                res = fut.result()
+            except Exception as ex:
+                res = [{"field": "", "error": str(ex)}]
+            # match the results to the signatures (by field name, else in order)
+            for i, sg in enumerate(self.signatures):
+                m = [r for r in (res or []) if r.get("field") and r["field"] == sg["field"]]
+                sg["check"] = m[0] if m else ((res[i] if res and i < len(res) else None)
+                                              if res is not None else None)
+                if sg["check"] and not sg["name"] and sg["check"].get("signer"):
+                    sg["name"] = sg["check"]["signer"]
+            self.verify = res
+            if self.win.viewer is self:
+                self.win.update_sig_bar()
+        timer.timeout.connect(poll)
+        timer.start(150)
+
     def signature_warning(self, rewrite):
         """Ask before an operation that would affect the digital signatures.
         rewrite: the file will be written anew (signatures become invalid)."""
@@ -2647,6 +2757,7 @@ class Viewer(QScrollArea):
                 self.signatures = read_signatures(self.doc, self.path)
             except Exception:
                 pass
+            self.start_verification()
             if self.win.viewer is self:
                 self.win.update_sig_bar()
         self.changed()
@@ -3154,13 +3265,14 @@ class MainWindow(QMainWindow):
             "<p>Annotations are saved as standard PDF annotations, so they can be read "
             "by Okular, Evince, Acrobat and other readers.</p>"
             "<p><b>Built on</b>: Python %s · Qt %s via PySide6 %s (LGPL) · "
-            "MuPDF via PyMuPDF %s (AGPL, Artifex) · NumPy %s (BSD).</p>"
+            "MuPDF via PyMuPDF %s (AGPL, Artifex) · NumPy %s (BSD) · pyHanko %s (MIT).</p>"
             "<p>Margo is <b>free software</b>, released under the GNU Affero General "
             "Public License, version 3 or later, and comes with no warranty.</p>"
             "<p>Vibe-coded by <b>Roberto Zamparelli</b> with <b>Claude Opus 5.5</b> "
             "(Anthropic), 2026.</p>%s"
             % (VERSION, sys.version.split()[0], qt, _pkg_version("PySide6"),
-               _pkg_version("pymupdf", fitz), _pkg_version("numpy", np), repo))
+               _pkg_version("pymupdf", fitz), _pkg_version("numpy", np),
+               _pkg_version("pyhanko"), repo))
         box.exec()
 
     def show_help(self, *_):
@@ -3481,9 +3593,34 @@ class MainWindow(QMainWindow):
             text += " — %s" % last["reason"]
         if any(sg["certified"] == 1 for sg in sigs):
             text += " · certified: no changes allowed"
-        if last["changed_after"]:
-            text += " · the file has been changed since"
-        text += " <span style='color:#5f7f66'>(not verified)</span>"
+        good = "#1f4d2b", "#e8f3ea", "#b9d8c0"
+        bad = "#7a1f1f", "#fbeaea", "#e3b5b5"
+        colors = good
+        if v.verify == "running":
+            text += " <span style='color:#5f7f66'>· checking the signature…</span>"
+        elif v.verify is None:
+            if last["changed_after"]:
+                text += " · the file has been changed since"
+            text += (" <span style='color:#5f7f66'>(not verified: the pyHanko library "
+                     "is not installed)</span>")
+        else:
+            checks = [verdict(sg.get("check"), sg["certified"]) for sg in sigs]
+            levels = [lv for lv, _ in checks]
+            if "bad" in levels:
+                colors = bad
+                n_bad = levels.count("bad")
+                first = [t for lv, t in checks if lv == "bad"][0]
+                text += " · <b>✗ %s</b>" % (first if len(sigs) == 1 else
+                                            "%d of %d signatures not valid" % (n_bad, len(sigs)))
+            elif "warn" in levels:
+                colors = ("#6b4e00", "#fdf4dc", "#e6d39a")
+                text += " · <b>⚠ %s</b>" % [t for lv, t in checks if lv == "warn"][-1]
+            else:
+                text += " · <b>✓ %s</b>" % checks[-1][1]
+            text += " <span style='color:#777'>(signer's identity not checked)</span>"
+        self.sig_bar.setStyleSheet(
+            "QFrame { background: %s; border-bottom: 1px solid %s; }"
+            "QLabel { color: %s; border: none; }" % (colors[1], colors[2], colors[0]))
         self.sig_label.setText(text)
         self.sig_bar.show()
 
@@ -3510,6 +3647,11 @@ class MainWindow(QMainWindow):
                                                2: "form filling and signing allowed",
                                                3: "form filling, signing and annotations allowed"}
                              .get(sg["certified"], "yes")))
+            lv, txt = verdict(sg.get("check"), sg["certified"]) \
+                if v.verify not in (None, "running") \
+                else (None, "checking…" if v.verify == "running"
+                      else "not verified (pyHanko not installed)")
+            rows.append(("Verification", {"ok": "✓ ", "warn": "⚠ ", "bad": "✗ "}.get(lv, "") + txt))
             if sg["covers_all"]:
                 rows.append(("Coverage", "the whole file as it is now"))
             elif sg["changed_after"]:
@@ -3523,9 +3665,10 @@ class MainWindow(QMainWindow):
         box.setWindowTitle("Digital signatures — %s" % os.path.basename(v.path))
         box.setTextFormat(Qt.RichText)
         box.setText("".join(parts) +
-                    "<p style='color:#666'>These are the details stated in the signature(s). "
-                    "Margo does not yet check whether a signature is genuine and the "
-                    "document unchanged; use a PDF reader that verifies signatures for that.</p>")
+                    "<p style='color:#666'>Verification checks that the signed content is "
+                    "intact and that each signature matches its certificate, and what "
+                    "changed afterwards. It does not check whether the signer's certificate "
+                    "comes from a trusted authority (who the signer really is).</p>")
         box.exec()
 
     def open_viewers(self):
@@ -3843,6 +3986,10 @@ def selftest():
     assert txt.search("ipsum"), "text search failed"
     write_highlight(page, txt.line_rects(*txt.search("ipsum")[0]), HIGHLIGHT_COLORS[0][1])
     page.get_pixmap()
+    import tempfile
+    tmp = os.path.join(tempfile.mkdtemp(), "selftest.pdf")
+    doc.save(tmp)
+    assert verify_signatures(tmp) == [], "signature verification (pyHanko) unavailable"
     assert not app_icon().isNull()
     preview_family()
     win = MainWindow()

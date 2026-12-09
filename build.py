@@ -76,6 +76,9 @@ def main():
            "--name", "Margo",
            "--icon", os.path.join(HERE, "assets", "margo.png"),
            "--hidden-import", "PySide6.QtSvg",
+           "--collect-submodules", "pyhanko.sign",
+           "--collect-submodules", "pyhanko.pdf_utils",
+           "--collect-submodules", "pyhanko_certvalidator",
            ]
     for mod in EXCLUDE:
         cmd += ["--exclude-module", mod]
