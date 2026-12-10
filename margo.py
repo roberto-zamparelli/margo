@@ -60,7 +60,7 @@ FILES AND DOCUMENTS (File, View, Window and Help menus)
 import sys
 import os
 
-VERSION = "0.17"
+VERSION = "0.18"
 REPO_URL = "https://github.com/roberto-zamparelli/margo"
 import json
 import math
@@ -75,7 +75,7 @@ try:
 except ImportError:  # older PyMuPDF
     import fitz
 
-from PySide6.QtCore import (Qt, QTimer, QPointF, QRectF, QEvent, QByteArray, QUrl, QPoint,
+from PySide6.QtCore import (Qt, QTimer, QPointF, QRectF, QEvent, QByteArray, QUrl, QPoint, QSize,
                             QLoggingCategory, QSettings)
 from PySide6.QtGui import (QImage, QPainter, QColor, QPen, QFont, QKeySequence,
                            QAction, QActionGroup, QGuiApplication, QPolygonF,
@@ -90,12 +90,14 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QScrollArea,
 from PySide6.QtPrintSupport import QPrinter, QPrintDialog, QAbstractPrintDialog
 
 # ---------------------------------------------------------------- settings
-COMMENT_COLOR = (0.78, 0.0, 0.0)     # RGB 0..1
+COMMENT_COLOR = (0.78, 0.0, 0.0)     # RGB 0..1 (the default: red)
+COMMENT_COLORS = [("red", (0.78, 0.0, 0.0)), ("black", (0.10, 0.10, 0.10)),
+                  ("blue", (0.05, 0.25, 0.75))]
 COMMENT_MAX_FS = 9.0                 # largest font size for comments (pt)
 COMMENT_MIN_FS = 4.0                 # below this, typing is blocked
 COMMENT_FS_STEP = 0.25
 COMMENT_PAD = 1.5                    # clearance kept around page content (pt)
-BOX_PAD = 1.5                        # box around anchored comments (pt)
+BOX_PAD = 3.0                        # space between an anchored comment and its box (pt)
 LEADER_WIDTH = 0.5                   # line width of boxes and leader arrows (pt)
 LEADER_SEARCH = 40                   # how far (pt) to look for a white gap
 ARROW_LEN = 3.0                      # length of the arrowhead (pt)
@@ -399,8 +401,7 @@ def text_box(lay, rect):
     r = boxes[0]
     for q in boxes[1:]:
         r |= q
-    r = fitz.Rect(r.x0 - BOX_PAD, r.y0 - BOX_PAD, r.x1 + BOX_PAD, r.y1 + BOX_PAD)
-    return r & fitz.Rect(rect)
+    return fitz.Rect(r.x0 - BOX_PAD, r.y0 - BOX_PAD, r.x1 + BOX_PAD, r.y1 + BOX_PAD)
 
 
 def write_comment(page, rect, text, lay, color=COMMENT_COLOR, anchor=None, leader=None):
@@ -413,7 +414,8 @@ def write_comment(page, rect, text, lay, color=COMMENT_COLOR, anchor=None, leade
     box = text_box(lay, rect) if anchor else None
     if box is not None and leader is None:
         leader = route_leader(InkMap(page), anchor[0], anchor[1], box)
-    annot = page.add_freetext_annot(rect, text, fontsize=lay.fs,
+    area = fitz.Rect(rect) if box is None else (fitz.Rect(rect) | box) & page.rect
+    annot = page.add_freetext_annot(area, text, fontsize=lay.fs,
                                     fontname="helv", text_color=color)
     annot.set_info(title=AUTHOR, content=text)
     annot.update()          # let MuPDF finish its own work first ...
@@ -423,15 +425,15 @@ def write_comment(page, rect, text, lay, color=COMMENT_COLOR, anchor=None, leade
            "/BaseFont /Helvetica /Encoding /WinAnsiEncoding >> >> >>")
     ap = doc.get_new_xref()
     doc.update_object(ap, "<< /Type /XObject /Subtype /Form /BBox [0 0 %.3f %.3f] "
-                      "/Resources %s >>" % (rect.width, rect.height, res))
+                      "/Resources %s >>" % (area.width, area.height, res))
     ops = ["q"]
     if box is not None:
         ops.append("%.3f %.3f %.3f RG %.2f w" % (lighter(color, LEADER_LIGHTEN) + (LEADER_WIDTH,)))
-        ops.append("%.2f %.2f %.2f %.2f re S" % (box.x0 - rect.x0, rect.y1 - box.y1,
+        ops.append("%.2f %.2f %.2f %.2f re S" % (box.x0 - area.x0, area.y1 - box.y1,
                                                  box.width, box.height))
     ops += ["%.3f %.3f %.3f rg" % color, "BT", "/MargoF %.2f Tf" % lay.fs]
     for x, b, t in list(lay.lines) + list(lay.marks):
-        ops.append("1 0 0 1 %.2f %.2f Tm %s Tj" % (x - rect.x0, rect.y1 - b, _pdf_string(t)))
+        ops.append("1 0 0 1 %.2f %.2f Tm %s Tj" % (x - area.x0, area.y1 - b, _pdf_string(t)))
     ops += ["ET", "Q"]
     doc.update_stream(ap, "\n".join(ops).encode("latin-1"))
     doc.xref_set_key(xref, "AP", "<< /N %d 0 R >>" % ap)
@@ -1136,8 +1138,9 @@ def preview_family():
 
 
 class CommentSession:
-    def __init__(self, pno, rect, space, text="", orig=None, anchor=None):
+    def __init__(self, pno, rect, space, text="", orig=None, anchor=None, color=COMMENT_COLOR):
         self.pno, self.rect, self.space = pno, rect, space
+        self.color = tuple(color)
         self.orig = orig                 # snapshot of the comment being edited
         self.anchor_pt = anchor          # point in the text the comment refers to
         lay = space.fit(text)
@@ -1259,7 +1262,7 @@ class Viewer(QScrollArea):
         self.links = {}
         self.tool = "view"
         self.mark_style = "highlight"
-        self.colors = {"highlight": 0, "underline": 5, "strikeout": 5, "squiggly": 5,
+        self.colors = {"comment": 0, "highlight": 0, "underline": 5, "strikeout": 5, "squiggly": 5,
                        "draw": 5}
         self.session = None
         self.drag = None
@@ -1917,7 +1920,7 @@ class Viewer(QScrollArea):
             end = QPointF(min(max(a.x(), r.x0), r.x1), min(max(a.y(), r.y0), r.y1))
             anchor_line = (a, end)
         if anchor_line:
-            c = QColor.fromRgbF(*COMMENT_COLOR)
+            c = QColor.fromRgbF(*(s.color if s and s.pno == pno else self.comment_rgb()))
             p.setPen(QPen(c, 1, Qt.DashLine))
             p.setBrush(Qt.NoBrush)
             p.drawLine(anchor_line[0] * z, anchor_line[1] * z)
@@ -1950,7 +1953,7 @@ class Viewer(QScrollArea):
             f.setStyleStrategy(QFont.PreferQuality)
             f.setPointSizeF(lay.fs * 72.0 / self.pages[pno].logicalDpiY())
             p.setFont(f)
-            c = QColor.fromRgbF(*COMMENT_COLOR)
+            c = QColor.fromRgbF(*s.color)
             p.setPen(c)
             # each character exactly where the PDF will put it, so the preview
             # and the cursor agree even if Qt's font differs slightly (macOS,
@@ -1989,15 +1992,41 @@ class Viewer(QScrollArea):
     def hl_color(self):
         return self.colors[self.mark_style]
 
+    def comment_rgb(self):
+        return COMMENT_COLORS[self.colors.get("comment", 0)][1]
+
     def color_context(self):
+        if self.tool == "comment":
+            return "comment"
         return "draw" if self.tool == "draw" else self.mark_style
 
     def set_hl_color(self, i):
+        if self.tool == "comment":
+            self.set_comment_color(i)
+            return
         if self.tool not in ("highlight", "draw"):
             self.set_tool("highlight")
         self.colors[self.color_context()] = i
         self.win.sync_options()
         self.status("Color: %s" % HIGHLIGHT_COLORS[i][0])
+
+    def set_comment_color(self, i):
+        """Color for new comments; also recolors the comment being typed, or the
+        selected comment."""
+        if not 0 <= i < len(COMMENT_COLORS):
+            return
+        name, rgb = COMMENT_COLORS[i]
+        self.colors["comment"] = i
+        s, sa = self.session, self.sel_annot
+        if s is not None:
+            s.color = rgb
+            self.pages[s.pno].update()
+        elif sa and sa[3] == "comment":
+            new = self.rewrite_comment(sa[0], sa[1], color=rgb)
+            if new:
+                self.select_annot(sa[0], new)
+        self.win.sync_options()
+        self.status("Comment color: %s" % name)
 
     def set_mark_style(self, style):
         self.mark_style = style
@@ -2333,8 +2362,8 @@ class Viewer(QScrollArea):
         if new:
             self.select_annot(pno, new)
 
-    def rewrite_comment(self, pno, xref, dx=0.0, dy=0.0, text=None):
-        """Move a comment and/or give it new text; returns the new xref."""
+    def rewrite_comment(self, pno, xref, dx=0.0, dy=0.0, text=None, color=None):
+        """Move a comment, give it new text and/or a new color; returns the new xref."""
         page = self.doc[pno]
         a = find_annot(page, xref)
         snap = snapshot(self.doc, a) if a else None
@@ -2358,7 +2387,7 @@ class Viewer(QScrollArea):
                         else "A comment cannot be empty (use Del to delete it).")
             self.changed()
             return None
-        new = write_comment(page, r, text, lay, d.get("color", COMMENT_COLOR),
+        new = write_comment(page, r, text, lay, color or d.get("color", COMMENT_COLOR),
                             anchor=d.get("anchor"))
         self.push_undo(pno, remove=[new], restore=[snap])
         return new
@@ -2464,9 +2493,9 @@ class Viewer(QScrollArea):
         self.status("Deleted (Ctrl+Z to undo).")
 
     # ---------------------------------------------------- comments
-    def start_comment(self, pno, rect, text="", orig=None, anchor=None):
+    def start_comment(self, pno, rect, text="", orig=None, anchor=None, color=None):
         self.session = CommentSession(pno, rect, FreeSpace(self.doc[pno], rect), text, orig,
-                                      anchor)
+                                      anchor, color or self.comment_rgb())
         self.pages[pno].setFocus()
         self.pages[pno].update()
         if not self.session.layout or not self.session.layout.slots:
@@ -2487,7 +2516,8 @@ class Viewer(QScrollArea):
         self.refresh(pno)
         d = snap["data"]
         anchor = QPointF(*d["anchor"]) if d.get("anchor") else None
-        self.start_comment(pno, fitz.Rect(d["rect"]), d["text"], snap, anchor)
+        self.start_comment(pno, fitz.Rect(d["rect"]), d["text"], snap, anchor,
+                           tuple(d.get("color", COMMENT_COLOR)))
 
     def set_text(self, new, cur):
         s = self.session
@@ -2657,7 +2687,7 @@ class Viewer(QScrollArea):
         new = None
         if s.text.strip() and s.layout is not None:
             a = s.anchor_pt
-            new = write_comment(self.doc[s.pno], s.rect, s.text, s.layout,
+            new = write_comment(self.doc[s.pno], s.rect, s.text, s.layout, s.color,
                                 anchor=(a.x(), a.y()) if a is not None else None)
         if s.orig is None:
             if new:
@@ -3002,8 +3032,15 @@ def _style_icon(style):
 
 
 def _swatch(rgb):
-    pm = QPixmap(16, 16)
-    pm.fill(QColor.fromRgbF(*rgb))
+    """A flat rectangular color sample, so the option row stays thin."""
+    pm = QPixmap(28, 12)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing)
+    p.setPen(QPen(QColor(0, 0, 0, 70), 1))
+    p.setBrush(QColor.fromRgbF(*rgb))
+    p.drawRoundedRect(QRectF(0.5, 0.5, 27, 11), 2, 2)
+    p.end()
     return QIcon(pm)
 
 
@@ -3163,6 +3200,7 @@ class MainWindow(QMainWindow):
         self.addToolBarBreak()
         ob = self.addToolBar("Options")
         ob.setMovable(False)
+        ob.setIconSize(QSize(28, 12))
         self.selmode_actions = {}
         mgroup = QActionGroup(self)
         for mode, label, tip in (
@@ -3198,6 +3236,16 @@ class MainWindow(QMainWindow):
             ob.addAction(a)
             self.color_actions.append(a)
         self.color_sep = ob.addSeparator()
+        self.comment_color_actions = []
+        ccgroup = QActionGroup(self)
+        for i, (name, rgb) in enumerate(COMMENT_COLORS):
+            a = QAction(_swatch(rgb), "%s comments (%d)" % (name, i + 1), self, checkable=True)
+            a.setToolTip("%s comments (%d)%s" % (name.capitalize(), i + 1,
+                                                 " — the default" if i == 0 else ""))
+            a.triggered.connect(lambda _=False, i=i: V().set_comment_color(i))
+            ccgroup.addAction(a)
+            ob.addAction(a)
+            self.comment_color_actions.append(a)
         self.option_hint = QLabel()
         self.option_hint.setStyleSheet("color: palette(mid); padding-left: 6px")
         ob.addWidget(self.option_hint)
@@ -3506,6 +3554,9 @@ class MainWindow(QMainWindow):
             a.setVisible(t in ("highlight", "draw"))
             a.setChecked(i == v.colors[ctx])
         self.color_sep.setVisible(t in ("highlight", "draw"))
+        for i, a in enumerate(self.comment_color_actions):
+            a.setVisible(t == "comment")
+            a.setChecked(i == v.colors.get("comment", 0))
         self.option_hint.setText(OPTION_HINTS.get(t, ""))
 
     def update_zoom(self):
