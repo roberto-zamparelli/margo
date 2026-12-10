@@ -11,6 +11,9 @@ exact word it refers to, routed through the gaps between text lines. Everything 
 saved as **standard PDF annotations**, so the result can be read in Okular, Evince,
 Acrobat and other PDF readers.
 
+An Android tablet version, which reads and writes the same annotation format, is in
+development: [Margo for Android](https://github.com/roberto-zamparelli/margo-android).
+
 ![Margo screenshot](assets/screenshot.png)
 
 ## Features
