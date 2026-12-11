@@ -2780,6 +2780,20 @@ class Viewer(QScrollArea):
         except Exception as ex:
             QMessageBox.critical(self.win, "Save failed", str(ex))
             return
+        # Work on the saved file from now on. MuPDF 1.28 writes a second incremental
+        # save of the same open document over the first one (whose changes are lost),
+        # and after a full rewrite the open document no longer matches the file.
+        # Object numbers do not change, so selection and undo stay valid.
+        try:
+            doc = fitz.open(self.path)
+            self.doc.close()
+            self.doc = doc
+            if self.presentation is not None:
+                self.presentation.doc = doc
+            self.texts.clear()
+            self.links.clear()
+        except Exception as ex:
+            QMessageBox.critical(self.win, "Save", "Saved, but the file could not be reopened: %s" % ex)
         self.stamp, self.pending = self.file_stamp(), None
         self.saved_len = len(self.undo)
         if self.signatures:
