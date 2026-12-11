@@ -202,6 +202,25 @@ def occupancy(page, scale, clip=None, threshold=None):
     return a.min(axis=2) < t, pix.x, pix.y
 
 
+# Dark mode: light and dark swapped but colours kept (CSS invert + hue-rotate(180deg),
+# as in Margo for Android), so a yellow highlight stays yellowish, red comments reddish.
+_HUE180 = np.array([[-0.574, 1.430, 0.144],
+                    [0.426, 0.430, 0.144],
+                    [0.426, 1.430, -0.856]], dtype=np.float32)
+
+
+def dark_samples(pix):
+    """The RGB samples of pix (alpha=False) in dark mode, as bytes."""
+    a = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.stride)
+    rgb = a[:, :pix.width * 3].reshape(pix.height, pix.width, 3).astype(np.float32)
+    out = np.empty_like(a)
+    # hue-rotate(invert(v)) = 255 - H v, since each row of H sums to 1
+    v = 255.0 - rgb @ _HUE180.T
+    out[:, :pix.width * 3] = np.clip(v + 0.5, 0, 255).astype(np.uint8).reshape(pix.height, -1)
+    out[:, pix.width * 3:] = 0
+    return out.tobytes()
+
+
 class FreeSpace:
     """The white space inside a rectangle of a page, and text flow into it."""
 
@@ -1258,6 +1277,7 @@ class Viewer(QScrollArea):
         self.rows = []
         self.facing = False
         self.cache = OrderedDict()
+        self.set_dark(win.dark)
         self.texts = {}
         self.links = {}
         self.tool = "view"
@@ -1808,13 +1828,24 @@ class Viewer(QScrollArea):
         dpr = self.devicePixelRatioF()
         m = fitz.Matrix(self.zoom * dpr, self.zoom * dpr)
         pix = self.doc[pno].get_pixmap(matrix=m, alpha=False)
-        img = QImage(pix.samples, pix.width, pix.height, pix.stride,
+        samples = dark_samples(pix) if self.win.dark else pix.samples
+        img = QImage(samples, pix.width, pix.height, pix.stride,
                      QImage.Format_RGB888).copy()
         img.setDevicePixelRatio(dpr)
         self.cache[pno] = img
         while len(self.cache) > 12:
             self.cache.popitem(last=False)
         return img
+
+    def set_dark(self, dark):
+        """Dark mode (see dark_samples): only the screen changes, never the PDF."""
+        pal = self.palette()
+        pal.setColor(QPalette.Dark, QColor(0x30, 0x30, 0x30) if dark
+                     else QApplication.palette().color(QPalette.Dark))
+        self.setPalette(pal)
+        self.cache.clear()
+        for w in self.pages:
+            w.update()
 
     def refresh(self, pno):
         self.cache.pop(pno, None)
@@ -1925,7 +1956,7 @@ class Viewer(QScrollArea):
             p.setBrush(Qt.NoBrush)
             p.drawLine(anchor_line[0] * z, anchor_line[1] * z)
             p.setBrush(c)
-            p.drawEllipse(anchor_line[0] * z, 2.5, 2.5)
+            p.drawEllipse(anchor_line[0] * z, 3.5, 3.5)
         if s and s.pno == pno:
             r, lay = s.rect, s.layout
             p.setPen(QPen(QColor(120, 120, 120), 1, Qt.DashLine))
@@ -2249,8 +2280,10 @@ class Viewer(QScrollArea):
                 if anchor is not None and r.contains(fitz.Point(anchor.x(), anchor.y())):
                     anchor = None
                 self.start_comment(pno, r, anchor=anchor)
-            elif click and self.on_text(pno, d["p0"]):    # (new) point for an arrow
-                self.pending_anchor = (pno, d["p0"], d["p0"])
+            elif click and self.on_text(pno, d["p0"], tol=max(2.0, 6.0 / self.zoom)):
+                a = self.snap_to_text(pno, d["p0"])       # (new) point for an arrow
+                self.pending_anchor = (pno, a, a)
+                self.pages[pno].update()
                 self.status("Now drag the rectangle for the comment (Esc cancels the arrow).")
             elif anchor is not None:                      # keep the arrow point waiting
                 self.status("Drag a rectangle (a bit larger) for the comment; "
@@ -2391,6 +2424,16 @@ class Viewer(QScrollArea):
                             anchor=d.get("anchor"))
         self.push_undo(pno, remove=[new], restore=[snap])
         return new
+
+    def snap_to_text(self, pno, pt):
+        """pt moved inside the box of the nearest character (for arrow points
+        that land just beside a small glyph)."""
+        txt = self.page_text(pno)
+        i = txt.nearest(pt.x(), pt.y())
+        if i is None:
+            return pt
+        x0, y0, x1, y1 = txt.arr[i].tolist()
+        return QPointF(min(max(pt.x(), x0), x1), min(max(pt.y(), y0), y1))
 
     def on_text(self, pno, pt, tol=2.0):
         """Is pt on (or within tol pt of) a character of the page?"""
@@ -3061,6 +3104,7 @@ def _swatch(rgb):
 class MainWindow(QMainWindow):
     def __init__(self, path=None):
         super().__init__()
+        self.dark = QSettings("Margo", "Margo").value("dark", False, type=bool)
         # one Viewer per open document, stacked; self.viewer is the visible one
         self.stack = QStackedWidget()
         central = QWidget()
@@ -3134,6 +3178,10 @@ class MainWindow(QMainWindow):
                                  menu=vm, checkable=True)
         action("&Presentation", ["F5"], lambda: V().present(), menu=vm,
                tip="Full screen, one page at a time; Esc leaves")
+        self.act_dark = action("&Dark mode", [], lambda: self.set_dark(self.act_dark.isChecked()),
+                               menu=vm, checkable=True,
+                               tip="Pages with light and dark swapped (the PDF does not change)")
+        self.act_dark.setChecked(self.dark)
         self.act_comments = action("&Comments panel", ["F9"], lambda: self.toggle_comments(),
                                    menu=vm, checkable=True)
         vm.addSeparator()
@@ -3600,6 +3648,12 @@ class MainWindow(QMainWindow):
     @property
     def viewer(self):
         return self._viewer
+
+    def set_dark(self, dark):
+        self.dark = dark
+        QSettings("Margo", "Margo").setValue("dark", dark)
+        for v in self.viewers:
+            v.set_dark(dark)
 
     def new_viewer(self):
         v = Viewer(self)

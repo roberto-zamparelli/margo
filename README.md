@@ -46,7 +46,8 @@ development: [Margo for Android](https://github.com/roberto-zamparelli/margo-and
   certificate, and what changed after signing. Whether the signer's certificate comes
   from a trusted authority is not checked. Margo warns before anything that would
   affect the signatures; annotations are saved after the signature, which stays valid.
-- **Facing pages**, **presentation mode** (F5), zoom with percentage, page counter.
+- **Facing pages**, **presentation mode** (F5), **dark mode** (View menu: light and dark
+  swapped, colours kept; the PDF does not change), zoom with percentage, page counter.
 - Unlimited **undo** (Ctrl+Z).
 
 ## Download (Windows, macOS, Linux)
