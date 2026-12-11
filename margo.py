@@ -60,7 +60,7 @@ FILES AND DOCUMENTS (File, View, Window and Help menus)
 import sys
 import os
 
-VERSION = "0.18"
+VERSION = "0.19"
 REPO_URL = "https://github.com/roberto-zamparelli/margo"
 import json
 import math
