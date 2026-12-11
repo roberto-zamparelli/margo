@@ -33,7 +33,8 @@ development: [Margo for Android](https://github.com/roberto-zamparelli/margo-and
   from the list or jump to it.
 - **Text search** (Ctrl+F) with match case and whole words; finds phrases and
   hyphenated words across line breaks.
-- **Text selection and copy**, with line breaks and hyphenation undone; **rectangular
+- **Text selection and copy**, with line breaks and hyphenation undone, also across
+  pages (the document scrolls when the mouse nears the top or bottom edge); **rectangular
   selection** for table columns (rows become lines, cells are separated by tabs).
 - **Links**: citations, cross-references and URLs; **back/forward** history.
 - **Automatic reload** when the PDF changes on disk — handy while writing LaTeX.

@@ -77,7 +77,7 @@ except ImportError:  # older PyMuPDF
 
 from PySide6.QtCore import (Qt, QTimer, QPointF, QRectF, QEvent, QByteArray, QUrl, QPoint, QSize,
                             QLoggingCategory, QSettings)
-from PySide6.QtGui import (QImage, QPainter, QColor, QPen, QFont, QKeySequence,
+from PySide6.QtGui import (QImage, QPainter, QColor, QPen, QFont, QKeySequence, QCursor,
                            QAction, QActionGroup, QGuiApplication, QPolygonF,
                            QPalette, QFontDatabase, QDesktopServices, QPixmap,
                            QIcon, QClipboard, QShortcut, QPageLayout)
@@ -1300,7 +1300,7 @@ class Viewer(QScrollArea):
         self.find_hits = []              # [(pno, Rect)] matches of the text search
         self.find_cur = -1
         self.find_query = ""
-        self.text_sel = None             # (pno, i, j, rects, text or None) selected text
+        self.text_sel = None             # {"parts": [(pno, rects)], "text": str} selected text
         self.sel_rect_mode = False       # Select tool: rectangle instead of text flow
         self.sel_annot = None            # (pno, xref, rect) selected annotation
         self.pending_anchor = None       # (pno, QPointF, current mouse QPointF)
@@ -1308,6 +1308,9 @@ class Viewer(QScrollArea):
         self.hold_timer = QTimer(self)
         self.hold_timer.setSingleShot(True)
         self.hold_timer.timeout.connect(self.on_hold)
+        self.sel_timer = QTimer(self)            # scrolls while selecting near an edge
+        self.sel_timer.setInterval(16)
+        self.sel_timer.timeout.connect(self.on_sel_scroll)
         self.poll = QTimer(self)
         self.poll.timeout.connect(self.check_file)
         self.poll.start(POLL_MS)
@@ -1890,12 +1893,9 @@ class Viewer(QScrollArea):
                 p.setBrush(QColor(60, 120, 255, 80))
                 for r in d["rects"]:
                     p.drawRect(QRectF(r.x0 * z, r.y0 * z, r.width * z, r.height * z))
-            elif d["kind"] in ("hl", "tsel"):
-                if d["kind"] == "hl":
-                    c = QColor.fromRgbF(*lighter(HIGHLIGHT_COLORS[self.hl_color][1]))
-                    c.setAlpha(160)
-                else:
-                    c = QColor(60, 120, 255, 80)
+            elif d["kind"] == "hl":
+                c = QColor.fromRgbF(*lighter(HIGHLIGHT_COLORS[self.hl_color][1]))
+                c.setAlpha(160)
                 p.setPen(Qt.NoPen)
                 p.setBrush(c)
                 for r in d["rects"]:
@@ -1933,12 +1933,15 @@ class Viewer(QScrollArea):
             p.setBrush(QColor(40, 110, 230, 18))
             p.drawRect(QRectF((r.x0 - 1.5) * z, (r.y0 - 1.5) * z,
                               (r.width + 3) * z, (r.height + 3) * z))
-        ts = self.text_sel
-        if ts and ts[0] == pno:
-            p.setPen(Qt.NoPen)
-            p.setBrush(QColor(60, 120, 255, 80))
-            for r in ts[3]:
-                p.drawRect(QRectF(r.x0 * z, r.y0 * z, r.width * z, r.height * z))
+        # selected text (or being selected), possibly over several pages
+        parts = (d["parts"] if d and d.get("kind") == "tsel"
+                 else self.text_sel["parts"] if self.text_sel else ())
+        for pg, rects in parts:
+            if pg == pno:
+                p.setPen(Qt.NoPen)
+                p.setBrush(QColor(60, 120, 255, 80))
+                for r in rects:
+                    p.drawRect(QRectF(r.x0 * z, r.y0 * z, r.width * z, r.height * z))
         pa = self.pending_anchor
         s = self.session
         anchor_line = None
@@ -2101,8 +2104,8 @@ class Viewer(QScrollArea):
                 return
             self.commit_comment()
             ts = self.text_sel
-            if ts and ts[0] == pno and any(r.contains(fitz.Point(pt.x(), pt.y()))
-                                           for r in ts[3]):
+            if ts and any(pg == pno and r.contains(fitz.Point(pt.x(), pt.y()))
+                          for pg, rects in ts["parts"] for r in rects):
                 self.selection_menu(e.globalPosition().toPoint())
             elif annot_at(self.doc[pno], pt.x(), pt.y()):
                 self.context_menu(pno, pt, e.globalPosition().toPoint())
@@ -2167,8 +2170,12 @@ class Viewer(QScrollArea):
             if not self.on_text(pno, pt, tol=max(2.0, 6.0 / self.zoom)):
                 self.status("Start the drag on the text.")   # clicked in empty space
                 return
-            self.drag = {"kind": "hl" if t == "highlight" else "tsel", "pno": pno,
-                         "i": i, "j": i, "rects": txt.line_rects(i, i)}
+            if t == "highlight":
+                self.drag = {"kind": "hl", "pno": pno, "i": i, "j": i,
+                             "rects": txt.line_rects(i, i)}
+            else:                              # the selection may go on into other pages
+                self.drag = {"kind": "tsel", "pno": pno, "i": i, "p1": pno, "j": i,
+                             "parts": [(pno, txt.line_rects(i, i))]}
         elif t == "draw":
             self.drag = {"kind": "ink", "pno": pno, "pts": [pt],
                          "straight": False, "rest": pt, "end": pt}
@@ -2214,12 +2221,12 @@ class Viewer(QScrollArea):
             d["dx"], d["dy"] = pt.x() - d["start"].x(), pt.y() - d["start"].y()
         if k == "rect":
             d["p1"] = pt
-        elif k == "rsel":
-            d["p1"] = pt
-            r = fitz.Rect(d["p0"].x(), d["p0"].y(), pt.x(), pt.y())
-            r.normalize()
-            d["text"], d["rects"] = self.page_text(pno).rect_select(r)
-        elif k in ("hl", "tsel"):
+        elif k in ("tsel", "rsel"):
+            self.sel_drag_to(e.globalPosition())
+            if self.edge_speed() and not self.sel_timer.isActive():
+                self.sel_timer.start()
+            return
+        elif k == "hl":
             txt = self.page_text(pno)
             j = txt.nearest(pt.x(), pt.y())
             if j != d["j"]:
@@ -2247,6 +2254,7 @@ class Viewer(QScrollArea):
     def mouse_release(self, pno, e):
         d, self.drag = self.drag, None
         self.hold_timer.stop()
+        self.sel_timer.stop()
         if not d:
             return
         k = d["kind"]
@@ -2299,13 +2307,19 @@ class Viewer(QScrollArea):
                                        self.mark_style)
                 self.push_undo(pno, remove=[xref])
         elif k == "tsel":
-            if d["rects"]:
-                self.text_sel = (pno, d["i"], d["j"], d["rects"], None)
-                QGuiApplication.clipboard().setText(self.selected_text(), QClipboard.Selection)
-                self.status("Selected. Ctrl+C copies; right-click for more.")
+            text = "\n".join(self.page_text(pg).text(a, b)
+                             for pg, a, b in self.sel_ranges(d)).strip()
+            if d["parts"] and text:
+                self.text_sel = {"parts": d["parts"], "text": text}
+                QGuiApplication.clipboard().setText(text, QClipboard.Selection)
+                n = len(d["parts"])
+                self.status("Selected%s. Ctrl+C copies; right-click for more."
+                            % (" text on %d pages" % n if n > 1 else ""))
+            for pg, _ in d["parts"]:
+                self.pages[pg].update()
         elif k == "rsel":
             if d.get("text"):
-                self.text_sel = (pno, -1, -1, d["rects"], d["text"])
+                self.text_sel = {"parts": [(pno, d["rects"])], "text": d["text"]}
                 QGuiApplication.clipboard().setText(d["text"], QClipboard.Selection)
                 nrows = d["text"].count("\n") + 1
                 self.status("Selected %d row%s. Ctrl+C copies (cells separated by tabs)."
@@ -2449,13 +2463,82 @@ class Viewer(QScrollArea):
     # ---------------------------------------------------- text selection
     def clear_text_sel(self):
         if self.text_sel:
-            pno = self.text_sel[0]
+            parts = self.text_sel["parts"]
             self.text_sel = None
-            self.pages[pno].update()
+            for pg, _ in parts:
+                self.pages[pg].update()
 
     def selected_text(self):
-        pno, i, j, _, text = self.text_sel
-        return text if text is not None else self.page_text(pno).text(i, j)
+        return self.text_sel["text"]
+
+    def page_at_global(self, gpos):
+        """The page under (or nearest to) the global point gpos, and the point in
+        that page's coordinates."""
+        c = self.container.mapFromGlobal(gpos)
+        row = min(self.rows, key=lambda r: max(r[0].y() - c.y(), 0,
+                                               c.y() - (r[0].y() + r[0].height())))
+        w = min(row, key=lambda w: max(w.x() - c.x(), 0, c.x() - (w.x() + w.width())))
+        return w.pno, QPointF((c.x() - w.x()) / self.zoom, (c.y() - w.y()) / self.zoom)
+
+    def sel_ranges(self, d):
+        """Pages of a text-flow selection drag d, each with its first and last character."""
+        p0, i0, p1, j = d["pno"], d["i"], d["p1"], d["j"]
+        if (p1, j) < (p0, i0):
+            p0, i0, p1, j = p1, j, p0, i0
+        out = []
+        for pg in range(p0, p1 + 1):
+            n = len(self.page_text(pg).arr)
+            if n:
+                out.append((pg, i0 if pg == p0 else 0, j if pg == p1 else n - 1))
+        return out
+
+    def sel_drag_to(self, gpos):
+        """Move the end of the selection being dragged to the global point gpos."""
+        d = self.drag
+        if d["kind"] == "rsel":
+            pno = d["pno"]
+            lp = self.pages[pno].mapFromGlobal(gpos)
+            pt = QPointF(lp.x() / self.zoom, lp.y() / self.zoom)
+            d["p1"] = pt
+            r = fitz.Rect(d["p0"].x(), d["p0"].y(), pt.x(), pt.y())
+            r.normalize()
+            d["text"], d["rects"] = self.page_text(pno).rect_select(r)
+            self.pages[pno].update()
+            return
+        pg, pt = self.page_at_global(gpos)
+        txt = self.page_text(pg)
+        if not len(txt.arr):
+            return                         # keep the end on the last page with text
+        j = txt.nearest(pt.x(), pt.y())
+        if (pg, j) == (d["p1"], d["j"]):
+            return
+        old = [p for p, _ in d["parts"]]
+        d["p1"], d["j"] = pg, j
+        d["parts"] = [(p, self.page_text(p).line_rects(a, b)) for p, a, b in self.sel_ranges(d)]
+        for p in set(old) | {p for p, _ in d["parts"]}:
+            self.pages[p].update()
+
+    def edge_speed(self):
+        """Scroll speed (pixels per tick) for the mouse near the top or bottom edge of
+        the window while selecting: faster the closer it gets (or beyond the edge)."""
+        y = self.viewport().mapFromGlobal(QCursor.pos()).y()
+        h, edge, vmax = self.viewport().height(), 40, 30
+        if y < edge:
+            return -vmax * min(1.0, (edge - y) / edge)
+        if y > h - edge:
+            return vmax * min(1.0, (y - (h - edge)) / edge)
+        return 0
+
+    def on_sel_scroll(self):
+        v = self.edge_speed() if self.drag and self.drag["kind"] in ("tsel", "rsel") else 0
+        if not v:
+            self.sel_timer.stop()
+            return
+        sb = self.verticalScrollBar()
+        before = sb.value()
+        sb.setValue(before + round(v))
+        if sb.value() != before:
+            self.sel_drag_to(QPointF(QCursor.pos()))
 
     def copy_selection(self):
         if self.text_sel:
@@ -2473,14 +2556,17 @@ class Viewer(QScrollArea):
             self.copy_selection()
         elif chosen in acts:
             st = acts[chosen]
-            pno, _, _, rects, _ = self.text_sel
-            xref = write_highlight(self.doc[pno], rects, HIGHLIGHT_COLORS[self.colors[st]][1], st)
+            parts = [(pg, rects) for pg, rects in self.text_sel["parts"] if rects]
             self.clear_text_sel()
-            self.push_undo(pno, remove=[xref])
+            for n, (pg, rects) in enumerate(parts):
+                xref = write_highlight(self.doc[pg], rects, HIGHLIGHT_COLORS[self.colors[st]][1], st)
+                self.push_undo(pg, remove=[xref], with_prev=n > 0)
 
     # ---------------------------------------------------- undo machinery
-    def push_undo(self, pno, remove=(), restore=()):
-        self.undo.append({"pno": pno, "remove": list(remove), "restore": list(restore)})
+    def push_undo(self, pno, remove=(), restore=(), with_prev=False):
+        """with_prev: undone together with the step before (a change over several pages)."""
+        self.undo.append({"pno": pno, "remove": list(remove), "restore": list(restore),
+                          "with_prev": with_prev})
         self.refresh(pno)
         self.changed()
 
@@ -2497,18 +2583,21 @@ class Viewer(QScrollArea):
             self.status("Nothing to undo.")
             return
         self.clear_annot_sel()
-        e = self.undo.pop()
-        page = self.doc[e["pno"]]
-        for x in e["remove"]:
-            remove_annot(page, x)
-        for sn in e["restore"]:
-            nx = recreate(page, sn)
-            if nx:
-                self.remap(sn["xref"], nx)
-                sn["xref"] = nx
-        if len(self.undo) < self.saved_len:
-            self.saved_len = -1          # below the saved state: file differs now
-        self.refresh(e["pno"])
+        while True:
+            e = self.undo.pop()
+            page = self.doc[e["pno"]]
+            for x in e["remove"]:
+                remove_annot(page, x)
+            for sn in e["restore"]:
+                nx = recreate(page, sn)
+                if nx:
+                    self.remap(sn["xref"], nx)
+                    sn["xref"] = nx
+            if len(self.undo) < self.saved_len:
+                self.saved_len = -1          # below the saved state: file differs now
+            self.refresh(e["pno"])
+            if not (e.get("with_prev") and self.undo):
+                break
         self.changed()
 
     def delete_annot(self, pno, xref):
