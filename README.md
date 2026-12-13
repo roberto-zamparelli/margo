@@ -12,7 +12,9 @@ saved as **standard PDF annotations**, so the result can be read in Okular, Evin
 Acrobat and other PDF readers.
 
 An Android tablet version, which reads and writes the same annotation format, is in
-development: [Margo for Android](https://github.com/roberto-zamparelli/margo-android).
+development, but already quite usable:
+[Margo for Android](https://github.com/roberto-zamparelli/margo-android); download the APK
+from its [latest release](https://github.com/roberto-zamparelli/margo-android/releases/latest).
 
 ![Margo screenshot](assets/screenshot.png)
 
