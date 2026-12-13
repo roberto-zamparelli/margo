@@ -21,6 +21,9 @@ development: [Margo for Android](https://github.com/roberto-zamparelli/margo-and
 - **Shaped comments** that use only the white space inside the rectangle you draw and
   avoid text, figures and colored areas; the font shrinks automatically, down to a
   minimum size.
+- **Between the lines**: zoom in and draw a thin rectangle between two lines of text to
+  write a small correction there (the font goes below the usual minimum, as small as
+  stays readable at that zoom).
 - **Anchored comments**: click a word first, then draw the comment. The comment gets a
   light box and an arrow that runs horizontally and vertically between the lines.
 - Full **editing** of comments: cursor, selection, cut/copy/paste; click a comment to

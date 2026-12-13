@@ -60,7 +60,7 @@ FILES AND DOCUMENTS (File, View, Window and Help menus)
 import sys
 import os
 
-VERSION = "0.19"
+VERSION = "0.20"
 REPO_URL = "https://github.com/roberto-zamparelli/margo"
 import json
 import math
@@ -110,6 +110,15 @@ INK_WIDTH = 1.0                      # pt
 HIGHLIGHT_LIGHTEN = 0.5               # 0 = full color, 1 = white
 HOLD_MS = 500                        # hold time that straightens a stroke
 MASK_SCALE = 4                       # pixels per pt for white-space detection
+# Writing between the lines (as in Margo for Android): when a rectangle has no white
+# space by the rules above, a zoomed-in view may use a thinner clearance and fonts
+# below COMMENT_MIN_FS; a comment smaller than that is such a "tight" comment.
+TIGHT_PAD = 0.3                      # clearance around page content (pt)
+TIGHT_MIN_FS = 1.5                   # smallest font size at any zoom
+TIGHT_MAX_FS = COMMENT_MIN_FS - COMMENT_FS_STEP
+TIGHT_BOX_PAD = 0.3                  # box around an anchored tight comment
+TIGHT_READABLE_PX = 8.0              # font size on screen below which it is not offered
+ENLARGE_HINT = " To write between the lines, enlarge the text (zoom in) and try again."
 INK_THRESHOLD = 242                  # a pixel is "occupied" if any of R, G, B is below this
                                      # (so pale colored areas count, not only dark ink)
 POLL_MS = 700                        # how often to check the file for changes
@@ -224,11 +233,15 @@ def dark_samples(pix):
 class FreeSpace:
     """The white space inside a rectangle of a page, and text flow into it."""
 
-    def __init__(self, page, rect):
+    def __init__(self, page, rect, tight_min=None):
+        """tight_min: the between-the-lines rules, from that font size."""
         self.rect = fitz.Rect(rect)
+        pad = COMMENT_PAD if tight_min is None else TIGHT_PAD
+        self.min_fs = COMMENT_MIN_FS if tight_min is None else tight_min
+        self.max_fs = COMMENT_MAX_FS if tight_min is None else TIGHT_MAX_FS
         s = MASK_SCALE
         occ, px, py = occupancy(page, s, clip=self.rect)
-        occ = _dilate(occ, int(np.ceil(COMMENT_PAD * s)))
+        occ = _dilate(occ, int(np.ceil(pad * s - 1e-9)))
         self.h, self.w = occ.shape
         self.ox, self.oy = px / s, py / s            # page coords of pixel (0,0)
         self.cum = np.zeros((self.h + 1, self.w), dtype=np.int32)
@@ -372,8 +385,12 @@ class FreeSpace:
                       pieces, nl_starts), fits
 
     # -- largest font size at which the text fits (None: does not fit)
+    def has_room(self):
+        """Whether any text at all fits (at the smallest font size)."""
+        return bool(self.regions(self.min_fs))
+
     def fit(self, text):
-        sizes = np.arange(COMMENT_MIN_FS, COMMENT_MAX_FS + 1e-9, COMMENT_FS_STEP)
+        sizes = np.arange(self.min_fs, self.max_fs + 1e-9, COMMENT_FS_STEP)
 
         def attempt(j):
             lay, ok = self.flow(text, float(sizes[j]))
@@ -420,7 +437,27 @@ def text_box(lay, rect):
     r = boxes[0]
     for q in boxes[1:]:
         r |= q
-    return fitz.Rect(r.x0 - BOX_PAD, r.y0 - BOX_PAD, r.x1 + BOX_PAD, r.y1 + BOX_PAD)
+    pad = TIGHT_BOX_PAD if lay.fs < COMMENT_MIN_FS else BOX_PAD
+    return fitz.Rect(r.x0 - pad, r.y0 - pad, r.x1 + pad, r.y1 + pad)
+
+
+def layout_for(page, rect, text, old_fs):
+    """Lay out a comment that had font size old_fs: a tight one may stay tight."""
+    lay = FreeSpace(page, rect).fit(text)
+    if lay is None and old_fs < COMMENT_MIN_FS:
+        lay = FreeSpace(page, rect, tight_min=old_fs).fit(text)
+    return lay
+
+
+def annots_signature(page):
+    """What a page's annotations look like (to tell whether they differ from the file)."""
+    out = []
+    for a in page.annots():
+        r = a.rect
+        stroke = (a.colors or {}).get("stroke") or ()
+        out.append((a.type[0], round(r.x0, 1), round(r.y0, 1), round(r.x1, 1), round(r.y1, 1),
+                    (a.info or {}).get("content", ""), tuple(round(c, 3) for c in stroke)))
+    return sorted(out)
 
 
 def write_comment(page, rect, text, lay, color=COMMENT_COLOR, anchor=None, leader=None):
@@ -950,7 +987,8 @@ def recreate(page, snap):
         if "lines" in d:
             lay = _Lay(d["fs"], [tuple(l) for l in d["lines"]], [tuple(m) for m in d["marks"]])
         else:
-            lay = FreeSpace(page, rect).fit(d["text"]) or _Lay(COMMENT_MIN_FS, [], [])
+            lay = (layout_for(page, rect, d["text"], d.get("fs", COMMENT_MAX_FS))
+                   or _Lay(COMMENT_MIN_FS, [], []))
         return write_comment(page, rect, d["text"], lay, d.get("color", COMMENT_COLOR),
                              anchor=d.get("anchor"), leader=d.get("leader"))
     if k == "highlight":
@@ -1323,6 +1361,22 @@ class Viewer(QScrollArea):
     @property
     def dirty(self):
         return len(self.undo) != self.saved_len
+
+    def same_as_file(self):
+        """Whether the annotations are back to what the file holds (e.g. comments added
+        and then deleted): only the pages changed since saving are compared."""
+        if not self.path or not os.path.exists(self.path):
+            return False
+        pages = (range(self.doc.page_count) if self.saved_len < 0
+                 else {e["pno"] for e in self.undo[self.saved_len:]})
+        try:
+            with fitz.open(self.path) as disk:
+                if disk.page_count != self.doc.page_count:
+                    return False
+                return all(annots_signature(self.doc[p]) == annots_signature(disk[p])
+                           for p in pages)
+        except Exception:
+            return False
 
     def status(self, msg):
         self.win.statusBar().showMessage(msg)
@@ -2283,7 +2337,11 @@ class Viewer(QScrollArea):
             anchor = pa[1] if pa and pa[0] == pno else None
             # a "click" tolerates a little hand movement: under 8 screen pixels
             click = max(r.width, r.height) * self.zoom < 8
-            if not click and r.width >= 15 and r.height >= 6:
+            # between the lines (zoomed in) a rectangle may be as low as one small line
+            t_min = self.tight_min_fs()
+            min_h = (min(6.0, t_min * LINE_SPACING + 2 * TIGHT_PAD)
+                     if t_min <= TIGHT_MAX_FS else 6.0)
+            if not click and r.width >= 15 and r.height >= min_h:
                 self.pending_anchor = None
                 if anchor is not None and r.contains(fitz.Point(anchor.x(), anchor.y())):
                     anchor = None
@@ -2300,7 +2358,7 @@ class Viewer(QScrollArea):
                 self.status("Click on the text to point an arrow at it, or drag "
                             "a rectangle for a simple comment.")
             else:
-                self.status("The rectangle is too small for a comment.")
+                self.status("The rectangle is too small for a comment." + ENLARGE_HINT)
         elif k == "hl":
             if d["rects"]:
                 xref = write_highlight(page, d["rects"], HIGHLIGHT_COLORS[self.hl_color][1],
@@ -2424,7 +2482,7 @@ class Viewer(QScrollArea):
         r += (max(0, pr.x0 - r.x0) - max(0, r.x1 - pr.x1),
               max(0, pr.y0 - r.y0) - max(0, r.y1 - pr.y1)) * 2
         remove_annot(page, xref)
-        lay = FreeSpace(page, r).fit(text) if text.strip() else None
+        lay = layout_for(page, r, text, d.get("fs", COMMENT_MAX_FS)) if text.strip() else None
         if lay is None:
             nx = recreate(page, snap)
             self.remap(xref, nx)
@@ -2625,13 +2683,36 @@ class Viewer(QScrollArea):
         self.status("Deleted (Ctrl+Z to undo).")
 
     # ---------------------------------------------------- comments
-    def start_comment(self, pno, rect, text="", orig=None, anchor=None, color=None):
-        self.session = CommentSession(pno, rect, FreeSpace(self.doc[pno], rect), text, orig,
+    def tight_min_fs(self):
+        """Smallest font for writing between the lines at the present zoom: the text
+        must stay readable on screen, so the more the page is enlarged, the smaller."""
+        return max(TIGHT_MIN_FS, TIGHT_READABLE_PX / self.zoom)
+
+    def start_comment(self, pno, rect, text="", orig=None, anchor=None, color=None,
+                      old_fs=COMMENT_MAX_FS):
+        page = self.doc[pno]
+        space = normal = FreeSpace(page, rect)
+        hint = None
+        # No room by the usual rules: try between the lines (font below 4 pt, thin
+        # clearance). An edited tight comment may keep its size even at a lower zoom.
+        if not (normal.fit(text) is not None if text else normal.has_room()):
+            t_min = min(self.tight_min_fs(), old_fs)
+            tight = FreeSpace(page, rect, tight_min=t_min) if t_min <= TIGHT_MAX_FS else None
+            if tight is not None and (tight.fit(text) is not None if text else tight.has_room()):
+                space = tight
+            elif (not text and t_min > TIGHT_MIN_FS
+                  and FreeSpace(page, rect, tight_min=TIGHT_MIN_FS).has_room()):
+                hint = "No white space found in that rectangle." + ENLARGE_HINT
+        self.session = CommentSession(pno, rect, space, text, orig,
                                       anchor, color or self.comment_rgb())
         self.pages[pno].setFocus()
         self.pages[pno].update()
-        if not self.session.layout or not self.session.layout.slots:
+        if hint:
+            self.status(hint)
+        elif not space.has_room():
             self.status("No white space found in that rectangle.")
+        elif space is not normal:
+            self.status("Between the lines (small text). Type the comment; Esc = finish.")
         else:
             self.status("Type the comment. Enter = new paragraph, Esc = finish.")
 
@@ -2649,7 +2730,7 @@ class Viewer(QScrollArea):
         d = snap["data"]
         anchor = QPointF(*d["anchor"]) if d.get("anchor") else None
         self.start_comment(pno, fitz.Rect(d["rect"]), d["text"], snap, anchor,
-                           tuple(d.get("color", COMMENT_COLOR)))
+                           tuple(d.get("color", COMMENT_COLOR)), d.get("fs", COMMENT_MAX_FS))
 
     def set_text(self, new, cur):
         s = self.session
@@ -4129,7 +4210,7 @@ class MainWindow(QMainWindow):
         v = v or self.viewer
         if v.session and v.session.text:
             v.commit_comment()
-        if not v.doc or not v.dirty:
+        if not v.doc or not v.dirty or v.same_as_file():
             return True
         if v is not self.viewer:
             self.switch_to(v)
