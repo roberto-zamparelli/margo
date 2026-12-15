@@ -11,11 +11,6 @@ exact word it refers to, routed through the gaps between text lines. Everything 
 saved as **standard PDF annotations**, so the result can be read in Okular, Evince,
 Acrobat and other PDF readers.
 
-An Android tablet version, which reads and writes the same annotation format, is in
-development, but already quite usable:
-[Margo for Android](https://github.com/roberto-zamparelli/margo-android); download the APK
-from its [latest release](https://github.com/roberto-zamparelli/margo-android/releases/latest).
-
 ![Margo screenshot](assets/screenshot.png)
 
 ## Features
@@ -23,23 +18,21 @@ from its [latest release](https://github.com/roberto-zamparelli/margo-android/re
 - **Shaped comments** that use only the white space inside the rectangle you draw and
   avoid text, figures and colored areas; the font shrinks automatically, down to a
   minimum size.
-- **Between the lines**: zoom in and draw a thin rectangle between two lines of text to
-  write a small correction there (the font goes below the usual minimum, as small as
-  stays readable at that zoom).
 - **Anchored comments**: click a word first, then draw the comment. The comment gets a
   light box and an arrow that runs horizontally and vertically between the lines.
 - Full **editing** of comments: cursor, selection, cut/copy/paste; click a comment to
   select it, drag it elsewhere (the text re-flows and the arrow is re-routed), press Del
   to delete it, double-click to edit it.
 - **Mark** tool, letter by letter, following text lines and columns: highlight,
-  underline, strike out, red wavy underline, in six colors.
+  underline, strike out, red wavy underline, in six colors; **Clear** removes marks
+  from the text you drag over (also partly, from the middle of a highlight).
 - **Freehand drawing**; hold the mouse still for half a second to make the line straight.
+  **Erase** (E) removes the drawings you drag across or click.
 - **Comments panel** (F9): all comments of the document, searchable; edit a comment
   from the list or jump to it.
 - **Text search** (Ctrl+F) with match case and whole words; finds phrases and
   hyphenated words across line breaks.
-- **Text selection and copy**, with line breaks and hyphenation undone, also across
-  pages (the document scrolls when the mouse nears the top or bottom edge); **rectangular
+- **Text selection and copy**, with line breaks and hyphenation undone; **rectangular
   selection** for table columns (rows become lines, cells are separated by tabs).
 - **Links**: citations, cross-references and URLs; **back/forward** history.
 - **Automatic reload** when the PDF changes on disk — handy while writing LaTeX.
@@ -52,8 +45,7 @@ from its [latest release](https://github.com/roberto-zamparelli/margo-android/re
   certificate, and what changed after signing. Whether the signer's certificate comes
   from a trusted authority is not checked. Margo warns before anything that would
   affect the signatures; annotations are saved after the signature, which stays valid.
-- **Facing pages**, **presentation mode** (F5), **dark mode** (View menu: light and dark
-  swapped, colours kept; the PDF does not change), zoom with percentage, page counter.
+- **Facing pages**, **presentation mode** (F5), zoom with percentage, page counter.
 - Unlimited **undo** (Ctrl+Z).
 
 ## Download (Windows, macOS, Linux)
@@ -131,9 +123,10 @@ This should also work on Windows and macOS, where it has not been tested yet.
 |---|---|
 | S / C / D | Select, Comment, Draw tools (V, Esc or clicking the active tool again: back to plain viewing) |
 | Ctrl+drag (Select) | Rectangular selection: only the text inside, e.g. table columns |
-| H / U / X / W | Mark tool: highlight, underline, strike out, wavy underline |
+| H / U / X / W / E | Mark tool: highlight, underline, strike out, wavy underline, clear marks |
+| E (in Draw) | Eraser for drawings; D goes back to the pen |
 | 1–6 | Color for marks and drawing |
-| Right-click on empty space | Comment ↔ Mark; in Draw: next color |
+| Right-click on empty space | Comment ↔ Mark; in Draw: next color (with the eraser: back to the pen) |
 | Del | Delete the selected annotation |
 | Ctrl+Z | Undo |
 | Ctrl+F, F3, Shift+F3 | Find, next, previous |

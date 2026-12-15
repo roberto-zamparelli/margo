@@ -25,8 +25,8 @@ TOOLS (top toolbar row; the second row shows the options of the current tool)
                pointing to that word. Enter = new paragraph, Esc = finish.
                While typing: arrows, Home/End, Shift+movement to select,
                Ctrl+A/C/X/V. Right-click on empty space: switch to Mark.
-     Mark      H highlight, U underline, X strike out, W wavy underline;
-               1-6 choose the color. Drag over the text, letter by letter.
+     Mark      H highlight, U underline, X strike out, W wavy underline,
+               E clear (removes these marks); 1-6 choose the color. Drag over the text, letter by letter.
                Right-click on empty space: back to Comment.
   D  Draw      freehand; hold the mouse still for half a second to make the
                line straight. Right-click: next color.
@@ -77,10 +77,10 @@ except ImportError:  # older PyMuPDF
 
 from PySide6.QtCore import (Qt, QTimer, QPointF, QRectF, QEvent, QByteArray, QUrl, QPoint, QSize,
                             QLoggingCategory, QSettings)
-from PySide6.QtGui import (QImage, QPainter, QColor, QPen, QFont, QKeySequence, QCursor,
+from PySide6.QtGui import (QImage, QPainter, QColor, QPen, QFont, QKeySequence,
                            QAction, QActionGroup, QGuiApplication, QPolygonF,
                            QPalette, QFontDatabase, QDesktopServices, QPixmap,
-                           QIcon, QClipboard, QShortcut, QPageLayout)
+                           QIcon, QClipboard, QShortcut, QPageLayout, QCursor)
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QScrollArea,
                                QVBoxLayout, QFileDialog, QMessageBox, QMenu,
                                QInputDialog, QLabel, QToolButton, QSizePolicy, QDockWidget,
@@ -110,15 +110,6 @@ INK_WIDTH = 1.0                      # pt
 HIGHLIGHT_LIGHTEN = 0.5               # 0 = full color, 1 = white
 HOLD_MS = 500                        # hold time that straightens a stroke
 MASK_SCALE = 4                       # pixels per pt for white-space detection
-# Writing between the lines (as in Margo for Android): when a rectangle has no white
-# space by the rules above, a zoomed-in view may use a thinner clearance and fonts
-# below COMMENT_MIN_FS; a comment smaller than that is such a "tight" comment.
-TIGHT_PAD = 0.3                      # clearance around page content (pt)
-TIGHT_MIN_FS = 1.5                   # smallest font size at any zoom
-TIGHT_MAX_FS = COMMENT_MIN_FS - COMMENT_FS_STEP
-TIGHT_BOX_PAD = 0.3                  # box around an anchored tight comment
-TIGHT_READABLE_PX = 8.0              # font size on screen below which it is not offered
-ENLARGE_HINT = " To write between the lines, enlarge the text (zoom in) and try again."
 INK_THRESHOLD = 242                  # a pixel is "occupied" if any of R, G, B is below this
                                      # (so pale colored areas count, not only dark ink)
 POLL_MS = 700                        # how often to check the file for changes
@@ -211,37 +202,14 @@ def occupancy(page, scale, clip=None, threshold=None):
     return a.min(axis=2) < t, pix.x, pix.y
 
 
-# Dark mode: light and dark swapped but colours kept (CSS invert + hue-rotate(180deg),
-# as in Margo for Android), so a yellow highlight stays yellowish, red comments reddish.
-_HUE180 = np.array([[-0.574, 1.430, 0.144],
-                    [0.426, 0.430, 0.144],
-                    [0.426, 1.430, -0.856]], dtype=np.float32)
-
-
-def dark_samples(pix):
-    """The RGB samples of pix (alpha=False) in dark mode, as bytes."""
-    a = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.stride)
-    rgb = a[:, :pix.width * 3].reshape(pix.height, pix.width, 3).astype(np.float32)
-    out = np.empty_like(a)
-    # hue-rotate(invert(v)) = 255 - H v, since each row of H sums to 1
-    v = 255.0 - rgb @ _HUE180.T
-    out[:, :pix.width * 3] = np.clip(v + 0.5, 0, 255).astype(np.uint8).reshape(pix.height, -1)
-    out[:, pix.width * 3:] = 0
-    return out.tobytes()
-
-
 class FreeSpace:
     """The white space inside a rectangle of a page, and text flow into it."""
 
-    def __init__(self, page, rect, tight_min=None):
-        """tight_min: the between-the-lines rules, from that font size."""
+    def __init__(self, page, rect):
         self.rect = fitz.Rect(rect)
-        pad = COMMENT_PAD if tight_min is None else TIGHT_PAD
-        self.min_fs = COMMENT_MIN_FS if tight_min is None else tight_min
-        self.max_fs = COMMENT_MAX_FS if tight_min is None else TIGHT_MAX_FS
         s = MASK_SCALE
         occ, px, py = occupancy(page, s, clip=self.rect)
-        occ = _dilate(occ, int(np.ceil(pad * s - 1e-9)))
+        occ = _dilate(occ, int(np.ceil(COMMENT_PAD * s)))
         self.h, self.w = occ.shape
         self.ox, self.oy = px / s, py / s            # page coords of pixel (0,0)
         self.cum = np.zeros((self.h + 1, self.w), dtype=np.int32)
@@ -385,12 +353,8 @@ class FreeSpace:
                       pieces, nl_starts), fits
 
     # -- largest font size at which the text fits (None: does not fit)
-    def has_room(self):
-        """Whether any text at all fits (at the smallest font size)."""
-        return bool(self.regions(self.min_fs))
-
     def fit(self, text):
-        sizes = np.arange(self.min_fs, self.max_fs + 1e-9, COMMENT_FS_STEP)
+        sizes = np.arange(COMMENT_MIN_FS, COMMENT_MAX_FS + 1e-9, COMMENT_FS_STEP)
 
         def attempt(j):
             lay, ok = self.flow(text, float(sizes[j]))
@@ -437,27 +401,7 @@ def text_box(lay, rect):
     r = boxes[0]
     for q in boxes[1:]:
         r |= q
-    pad = TIGHT_BOX_PAD if lay.fs < COMMENT_MIN_FS else BOX_PAD
-    return fitz.Rect(r.x0 - pad, r.y0 - pad, r.x1 + pad, r.y1 + pad)
-
-
-def layout_for(page, rect, text, old_fs):
-    """Lay out a comment that had font size old_fs: a tight one may stay tight."""
-    lay = FreeSpace(page, rect).fit(text)
-    if lay is None and old_fs < COMMENT_MIN_FS:
-        lay = FreeSpace(page, rect, tight_min=old_fs).fit(text)
-    return lay
-
-
-def annots_signature(page):
-    """What a page's annotations look like (to tell whether they differ from the file)."""
-    out = []
-    for a in page.annots():
-        r = a.rect
-        stroke = (a.colors or {}).get("stroke") or ()
-        out.append((a.type[0], round(r.x0, 1), round(r.y0, 1), round(r.x1, 1), round(r.y1, 1),
-                    (a.info or {}).get("content", ""), tuple(round(c, 3) for c in stroke)))
-    return sorted(out)
+    return fitz.Rect(r.x0 - BOX_PAD, r.y0 - BOX_PAD, r.x1 + BOX_PAD, r.y1 + BOX_PAD)
 
 
 def write_comment(page, rect, text, lay, color=COMMENT_COLOR, anchor=None, leader=None):
@@ -987,8 +931,7 @@ def recreate(page, snap):
         if "lines" in d:
             lay = _Lay(d["fs"], [tuple(l) for l in d["lines"]], [tuple(m) for m in d["marks"]])
         else:
-            lay = (layout_for(page, rect, d["text"], d.get("fs", COMMENT_MAX_FS))
-                   or _Lay(COMMENT_MIN_FS, [], []))
+            lay = FreeSpace(page, rect).fit(d["text"]) or _Lay(COMMENT_MIN_FS, [], [])
         return write_comment(page, rect, d["text"], lay, d.get("color", COMMENT_COLOR),
                              anchor=d.get("anchor"), leader=d.get("leader"))
     if k == "highlight":
@@ -1008,6 +951,31 @@ def _seg_dist(p, a, b):
     L = dx * dx + dy * dy
     t = 0.0 if L == 0 else max(0.0, min(1.0, ((p[0] - ax) * dx + (p[1] - ay) * dy) / L))
     return ((p[0] - ax - t * dx) ** 2 + (p[1] - ay - t * dy) ** 2) ** 0.5
+
+
+def _seg_seg_dist(a, b, c, d):
+    """Distance between segments a-b and c-d."""
+    def cross(o, p, q):
+        return (p[0] - o[0]) * (q[1] - o[1]) - (p[1] - o[1]) * (q[0] - o[0])
+    d1, d2, d3, d4 = cross(a, b, c), cross(a, b, d), cross(c, d, a), cross(c, d, b)
+    if ((d1 > 0) != (d2 > 0)) and ((d3 > 0) != (d4 > 0)):
+        return 0.0
+    return min(_seg_dist(a, c, d), _seg_dist(b, c, d), _seg_dist(c, a, b), _seg_dist(d, a, b))
+
+
+def drawings_on(page):
+    """[(xref, strokes)] of the drawings on a page (ink and straight lines; not
+    the arrows of comments)."""
+    out = []
+    for a in page.annots():
+        t = a.type[1]
+        if t not in ("Ink", "Line"):
+            continue
+        v = a.vertices or []
+        strokes = v if (v and isinstance(v[0], (list, tuple)) and v[0]
+                        and isinstance(v[0][0], (list, tuple))) else [v]
+        out.append((a.xref, [[(float(x), float(y)) for x, y in st] for st in strokes if st]))
+    return out
 
 
 def annot_at(page, x, y):
@@ -1289,10 +1257,11 @@ class Viewer(QScrollArea):
                    "Click a comment to select it (drag = move, Del = delete, "
                    "double-click = edit).",
         "highlight": "Drag over the text to mark it. H highlight, U underline, X strike out, "
-                     "W wavy underline; keys 1-6 change the color.",
+                     "W wavy, E clear marks; keys 1-6 change the color.",
         "select": "Drag over the text to select it; Ctrl+C copies (middle-click pastes too). "
                   "Right-click the selection to copy or highlight it.",
-        "draw": "Draw freely; hold the mouse still for half a second to make a straight line.",
+        "draw": "Draw freely; hold the mouse still for half a second to make a straight line. "
+                "E: eraser.",
     }
     CURSORS = {"view": Qt.OpenHandCursor, "comment": Qt.CrossCursor,
                "highlight": Qt.IBeamCursor, "draw": Qt.CrossCursor,
@@ -1315,12 +1284,12 @@ class Viewer(QScrollArea):
         self.rows = []
         self.facing = False
         self.cache = OrderedDict()
-        self.set_dark(win.dark)
         self.texts = {}
         self.links = {}
         self.tool = "view"
         self.mark_style = "highlight"
-        self.colors = {"comment": 0, "highlight": 0, "underline": 5, "strikeout": 5, "squiggly": 5,
+        self.draw_mode = "pen"          # "pen" or "erase"
+        self.colors = {"comment": 0, "highlight": 0, "underline": 5, "strikeout": 5, "squiggly": 5, "clear": 0,
                        "draw": 5}
         self.session = None
         self.drag = None
@@ -1338,7 +1307,7 @@ class Viewer(QScrollArea):
         self.find_hits = []              # [(pno, Rect)] matches of the text search
         self.find_cur = -1
         self.find_query = ""
-        self.text_sel = None             # {"parts": [(pno, rects)], "text": str} selected text
+        self.text_sel = None             # (pno, i, j, rects, text or None) selected text
         self.sel_rect_mode = False       # Select tool: rectangle instead of text flow
         self.sel_annot = None            # (pno, xref, rect) selected annotation
         self.pending_anchor = None       # (pno, QPointF, current mouse QPointF)
@@ -1346,9 +1315,6 @@ class Viewer(QScrollArea):
         self.hold_timer = QTimer(self)
         self.hold_timer.setSingleShot(True)
         self.hold_timer.timeout.connect(self.on_hold)
-        self.sel_timer = QTimer(self)            # scrolls while selecting near an edge
-        self.sel_timer.setInterval(16)
-        self.sel_timer.timeout.connect(self.on_sel_scroll)
         self.poll = QTimer(self)
         self.poll.timeout.connect(self.check_file)
         self.poll.start(POLL_MS)
@@ -1361,22 +1327,6 @@ class Viewer(QScrollArea):
     @property
     def dirty(self):
         return len(self.undo) != self.saved_len
-
-    def same_as_file(self):
-        """Whether the annotations are back to what the file holds (e.g. comments added
-        and then deleted): only the pages changed since saving are compared."""
-        if not self.path or not os.path.exists(self.path):
-            return False
-        pages = (range(self.doc.page_count) if self.saved_len < 0
-                 else {e["pno"] for e in self.undo[self.saved_len:]})
-        try:
-            with fitz.open(self.path) as disk:
-                if disk.page_count != self.doc.page_count:
-                    return False
-                return all(annots_signature(self.doc[p]) == annots_signature(disk[p])
-                           for p in pages)
-        except Exception:
-            return False
 
     def status(self, msg):
         self.win.statusBar().showMessage(msg)
@@ -1885,24 +1835,13 @@ class Viewer(QScrollArea):
         dpr = self.devicePixelRatioF()
         m = fitz.Matrix(self.zoom * dpr, self.zoom * dpr)
         pix = self.doc[pno].get_pixmap(matrix=m, alpha=False)
-        samples = dark_samples(pix) if self.win.dark else pix.samples
-        img = QImage(samples, pix.width, pix.height, pix.stride,
+        img = QImage(pix.samples, pix.width, pix.height, pix.stride,
                      QImage.Format_RGB888).copy()
         img.setDevicePixelRatio(dpr)
         self.cache[pno] = img
         while len(self.cache) > 12:
             self.cache.popitem(last=False)
         return img
-
-    def set_dark(self, dark):
-        """Dark mode (see dark_samples): only the screen changes, never the PDF."""
-        pal = self.palette()
-        pal.setColor(QPalette.Dark, QColor(0x30, 0x30, 0x30) if dark
-                     else QApplication.palette().color(QPalette.Dark))
-        self.setPalette(pal)
-        self.cache.clear()
-        for w in self.pages:
-            w.update()
 
     def refresh(self, pno):
         self.cache.pop(pno, None)
@@ -1917,6 +1856,11 @@ class Viewer(QScrollArea):
                 p.setPen(QPen(QColor(90, 90, 90), 1, Qt.DashLine))
                 p.setBrush(Qt.NoBrush)
                 p.drawRect(QRectF(d["p0"] * z, d["p1"] * z).normalized())
+            elif d["kind"] == "hl" and self.mark_style == "clear":
+                p.setPen(QPen(QColor(90, 90, 90), 1, Qt.DashLine))
+                p.setBrush(QColor(255, 255, 255, 110))
+                for r in d["rects"]:
+                    p.drawRect(QRectF(r.x0 * z, r.y0 * z, r.width * z, r.height * z))
             elif d["kind"] == "hl" and self.mark_style != "highlight":
                 c = QColor.fromRgbF(*HIGHLIGHT_COLORS[self.hl_color][1])
                 p.setPen(QPen(c, max(1.0, 0.8 * z)))
@@ -1947,13 +1891,26 @@ class Viewer(QScrollArea):
                 p.setBrush(QColor(60, 120, 255, 80))
                 for r in d["rects"]:
                     p.drawRect(QRectF(r.x0 * z, r.y0 * z, r.width * z, r.height * z))
-            elif d["kind"] == "hl":
-                c = QColor.fromRgbF(*lighter(HIGHLIGHT_COLORS[self.hl_color][1]))
-                c.setAlpha(160)
+            elif d["kind"] in ("hl", "tsel"):
+                if d["kind"] == "hl":
+                    c = QColor.fromRgbF(*lighter(HIGHLIGHT_COLORS[self.hl_color][1]))
+                    c.setAlpha(160)
+                else:
+                    c = QColor(60, 120, 255, 80)
                 p.setPen(Qt.NoPen)
                 p.setBrush(c)
                 for r in d["rects"]:
                     p.drawRect(QRectF(r.x0 * z, r.y0 * z, r.width * z, r.height * z))
+            elif d["kind"] == "erase":
+                p.setPen(QPen(QColor(120, 120, 120, 140), max(1.0, 1.0 * z), Qt.SolidLine,
+                              Qt.RoundCap, Qt.RoundJoin))
+                p.drawPolyline(QPolygonF([q * z for q in d["pts"]]))
+                p.setPen(QPen(QColor(255, 255, 255, 200), max(3.0, 3.0 * z), Qt.SolidLine,
+                              Qt.RoundCap, Qt.RoundJoin))
+                for xref, strokes in d["cands"]:
+                    if xref in d["hit"]:          # about to go: shown washed out
+                        for st in strokes:
+                            p.drawPolyline(QPolygonF([QPointF(x * z, y * z) for x, y in st]))
             elif d["kind"] == "ink":
                 c = QColor.fromRgbF(*self.ink_rgb())
                 p.setPen(QPen(c, max(1.0, INK_WIDTH * z), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
@@ -1987,15 +1944,12 @@ class Viewer(QScrollArea):
             p.setBrush(QColor(40, 110, 230, 18))
             p.drawRect(QRectF((r.x0 - 1.5) * z, (r.y0 - 1.5) * z,
                               (r.width + 3) * z, (r.height + 3) * z))
-        # selected text (or being selected), possibly over several pages
-        parts = (d["parts"] if d and d.get("kind") == "tsel"
-                 else self.text_sel["parts"] if self.text_sel else ())
-        for pg, rects in parts:
-            if pg == pno:
-                p.setPen(Qt.NoPen)
-                p.setBrush(QColor(60, 120, 255, 80))
-                for r in rects:
-                    p.drawRect(QRectF(r.x0 * z, r.y0 * z, r.width * z, r.height * z))
+        ts = self.text_sel
+        if ts and ts[0] == pno:
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(60, 120, 255, 80))
+            for r in ts[3]:
+                p.drawRect(QRectF(r.x0 * z, r.y0 * z, r.width * z, r.height * z))
         pa = self.pending_anchor
         s = self.session
         anchor_line = None
@@ -2013,7 +1967,7 @@ class Viewer(QScrollArea):
             p.setBrush(Qt.NoBrush)
             p.drawLine(anchor_line[0] * z, anchor_line[1] * z)
             p.setBrush(c)
-            p.drawEllipse(anchor_line[0] * z, 3.5, 3.5)
+            p.drawEllipse(anchor_line[0] * z, 2.5, 2.5)
         if s and s.pno == pno:
             r, lay = s.rect, s.layout
             p.setPen(QPen(QColor(120, 120, 120), 1, Qt.DashLine))
@@ -2067,6 +2021,8 @@ class Viewer(QScrollArea):
             self.pages[self.pending_anchor[0]].update()
             self.pending_anchor = None
         self.tool = tool
+        if tool == "draw":
+            self.draw_mode = "pen"
         for w in self.pages:
             w.setCursor(self.CURSORS[tool])
         self.win.show_tool(tool)
@@ -2094,6 +2050,10 @@ class Viewer(QScrollArea):
             return
         if self.tool not in ("highlight", "draw"):
             self.set_tool("highlight")
+        if self.tool == "draw" and self.draw_mode == "erase":
+            self.set_draw_mode("pen")
+        if self.tool == "highlight" and self.mark_style == "clear":   # a color: back to marking
+            self.mark_style = getattr(self, "prev_mark_style", "highlight")
         self.colors[self.color_context()] = i
         self.win.sync_options()
         self.status("Color: %s" % HIGHLIGHT_COLORS[i][0])
@@ -2116,7 +2076,24 @@ class Viewer(QScrollArea):
         self.win.sync_options()
         self.status("Comment color: %s" % name)
 
+    def set_draw_mode(self, mode):
+        """Draw tool: "pen" draws, "erase" removes the drawings you drag across."""
+        if self.tool != "draw":
+            self.set_tool("draw")
+        self.draw_mode = mode
+        cur = _eraser_cursor() if mode == "erase" else self.CURSORS["draw"]
+        for w in self.pages:
+            w.setCursor(cur)
+        self.win.sync_options()
+        self.status("Eraser: drag across drawings (or click one) to remove them."
+                    if mode == "erase" else self.HINTS["draw"])
+
     def set_mark_style(self, style):
+        if style == "clear" and self.tool == "draw":   # E in the Draw tool: eraser
+            self.set_draw_mode("erase")
+            return
+        if style != "clear":
+            self.prev_mark_style = style
         self.mark_style = style
         if self.tool != "highlight":
             self.set_tool("highlight")
@@ -2158,8 +2135,8 @@ class Viewer(QScrollArea):
                 return
             self.commit_comment()
             ts = self.text_sel
-            if ts and any(pg == pno and r.contains(fitz.Point(pt.x(), pt.y()))
-                          for pg, rects in ts["parts"] for r in rects):
+            if ts and ts[0] == pno and any(r.contains(fitz.Point(pt.x(), pt.y()))
+                                           for r in ts[3]):
                 self.selection_menu(e.globalPosition().toPoint())
             elif annot_at(self.doc[pno], pt.x(), pt.y()):
                 self.context_menu(pno, pt, e.globalPosition().toPoint())
@@ -2167,6 +2144,8 @@ class Viewer(QScrollArea):
                 self.set_tool("highlight")
             elif self.tool == "highlight":
                 self.set_tool("comment")
+            elif self.tool == "draw" and self.draw_mode == "erase":
+                self.set_draw_mode("pen")
             elif self.tool == "draw":               # cycle the drawing colors
                 self.set_hl_color((self.colors["draw"] + 1) % len(HIGHLIGHT_COLORS))
             return
@@ -2224,12 +2203,12 @@ class Viewer(QScrollArea):
             if not self.on_text(pno, pt, tol=max(2.0, 6.0 / self.zoom)):
                 self.status("Start the drag on the text.")   # clicked in empty space
                 return
-            if t == "highlight":
-                self.drag = {"kind": "hl", "pno": pno, "i": i, "j": i,
-                             "rects": txt.line_rects(i, i)}
-            else:                              # the selection may go on into other pages
-                self.drag = {"kind": "tsel", "pno": pno, "i": i, "p1": pno, "j": i,
-                             "parts": [(pno, txt.line_rects(i, i))]}
+            self.drag = {"kind": "hl" if t == "highlight" else "tsel", "pno": pno,
+                         "i": i, "j": i, "rects": txt.line_rects(i, i)}
+        elif t == "draw" and self.draw_mode == "erase":
+            self.drag = {"kind": "erase", "pno": pno, "pts": [pt],
+                         "cands": drawings_on(self.doc[pno]), "hit": []}
+            self.erase_hits(self.drag, pt, pt)
         elif t == "draw":
             self.drag = {"kind": "ink", "pno": pno, "pts": [pt],
                          "straight": False, "rest": pt, "end": pt}
@@ -2275,17 +2254,20 @@ class Viewer(QScrollArea):
             d["dx"], d["dy"] = pt.x() - d["start"].x(), pt.y() - d["start"].y()
         if k == "rect":
             d["p1"] = pt
-        elif k in ("tsel", "rsel"):
-            self.sel_drag_to(e.globalPosition())
-            if self.edge_speed() and not self.sel_timer.isActive():
-                self.sel_timer.start()
-            return
-        elif k == "hl":
+        elif k == "rsel":
+            d["p1"] = pt
+            r = fitz.Rect(d["p0"].x(), d["p0"].y(), pt.x(), pt.y())
+            r.normalize()
+            d["text"], d["rects"] = self.page_text(pno).rect_select(r)
+        elif k in ("hl", "tsel"):
             txt = self.page_text(pno)
             j = txt.nearest(pt.x(), pt.y())
             if j != d["j"]:
                 d["j"] = j
                 d["rects"] = txt.line_rects(d["i"], j)
+        elif k == "erase":
+            self.erase_hits(d, d["pts"][-1], pt)
+            d["pts"].append(pt)
         elif k == "ink":
             if d["straight"]:
                 d["end"] = pt
@@ -2308,7 +2290,6 @@ class Viewer(QScrollArea):
     def mouse_release(self, pno, e):
         d, self.drag = self.drag, None
         self.hold_timer.stop()
-        self.sel_timer.stop()
         if not d:
             return
         k = d["kind"]
@@ -2337,19 +2318,13 @@ class Viewer(QScrollArea):
             anchor = pa[1] if pa and pa[0] == pno else None
             # a "click" tolerates a little hand movement: under 8 screen pixels
             click = max(r.width, r.height) * self.zoom < 8
-            # between the lines (zoomed in) a rectangle may be as low as one small line
-            t_min = self.tight_min_fs()
-            min_h = (min(6.0, t_min * LINE_SPACING + 2 * TIGHT_PAD)
-                     if t_min <= TIGHT_MAX_FS else 6.0)
-            if not click and r.width >= 15 and r.height >= min_h:
+            if not click and r.width >= 15 and r.height >= 6:
                 self.pending_anchor = None
                 if anchor is not None and r.contains(fitz.Point(anchor.x(), anchor.y())):
                     anchor = None
                 self.start_comment(pno, r, anchor=anchor)
-            elif click and self.on_text(pno, d["p0"], tol=max(2.0, 6.0 / self.zoom)):
-                a = self.snap_to_text(pno, d["p0"])       # (new) point for an arrow
-                self.pending_anchor = (pno, a, a)
-                self.pages[pno].update()
+            elif click and self.on_text(pno, d["p0"]):    # (new) point for an arrow
+                self.pending_anchor = (pno, d["p0"], d["p0"])
                 self.status("Now drag the rectangle for the comment (Esc cancels the arrow).")
             elif anchor is not None:                      # keep the arrow point waiting
                 self.status("Drag a rectangle (a bit larger) for the comment; "
@@ -2358,30 +2333,37 @@ class Viewer(QScrollArea):
                 self.status("Click on the text to point an arrow at it, or drag "
                             "a rectangle for a simple comment.")
             else:
-                self.status("The rectangle is too small for a comment." + ENLARGE_HINT)
+                self.status("The rectangle is too small for a comment.")
         elif k == "hl":
-            if d["rects"]:
+            if d["rects"] and self.mark_style == "clear":
+                self.clear_marks(pno, d["rects"])
+            elif d["rects"]:
                 xref = write_highlight(page, d["rects"], HIGHLIGHT_COLORS[self.hl_color][1],
                                        self.mark_style)
                 self.push_undo(pno, remove=[xref])
         elif k == "tsel":
-            text = "\n".join(self.page_text(pg).text(a, b)
-                             for pg, a, b in self.sel_ranges(d)).strip()
-            if d["parts"] and text:
-                self.text_sel = {"parts": d["parts"], "text": text}
-                QGuiApplication.clipboard().setText(text, QClipboard.Selection)
-                n = len(d["parts"])
-                self.status("Selected%s. Ctrl+C copies; right-click for more."
-                            % (" text on %d pages" % n if n > 1 else ""))
-            for pg, _ in d["parts"]:
-                self.pages[pg].update()
+            if d["rects"]:
+                self.text_sel = (pno, d["i"], d["j"], d["rects"], None)
+                QGuiApplication.clipboard().setText(self.selected_text(), QClipboard.Selection)
+                self.status("Selected. Ctrl+C copies; right-click for more.")
         elif k == "rsel":
             if d.get("text"):
-                self.text_sel = {"parts": [(pno, d["rects"])], "text": d["text"]}
+                self.text_sel = (pno, -1, -1, d["rects"], d["text"])
                 QGuiApplication.clipboard().setText(d["text"], QClipboard.Selection)
                 nrows = d["text"].count("\n") + 1
                 self.status("Selected %d row%s. Ctrl+C copies (cells separated by tabs)."
                             % (nrows, "" if nrows == 1 else "s"))
+        elif k == "erase":
+            if d["hit"]:
+                snaps = [sn for sn in (snapshot(self.doc, a) for a in page.annots()
+                                       if a.xref in d["hit"]) if sn]
+                self.clear_annot_sel()
+                for sn in snaps:
+                    remove_annot(page, sn["xref"])
+                self.push_undo(pno, restore=snaps)
+                n = len(snaps)
+                self.status("%d drawing%s erased (Ctrl+Z brings %s back)."
+                            % (n, "" if n == 1 else "s", "it" if n == 1 else "them"))
         elif k == "ink":
             pts = [(q.x(), q.y()) for q in d["pts"]]
             if d["straight"]:
@@ -2482,7 +2464,7 @@ class Viewer(QScrollArea):
         r += (max(0, pr.x0 - r.x0) - max(0, r.x1 - pr.x1),
               max(0, pr.y0 - r.y0) - max(0, r.y1 - pr.y1)) * 2
         remove_annot(page, xref)
-        lay = layout_for(page, r, text, d.get("fs", COMMENT_MAX_FS)) if text.strip() else None
+        lay = FreeSpace(page, r).fit(text) if text.strip() else None
         if lay is None:
             nx = recreate(page, snap)
             self.remap(xref, nx)
@@ -2496,16 +2478,6 @@ class Viewer(QScrollArea):
                             anchor=d.get("anchor"))
         self.push_undo(pno, remove=[new], restore=[snap])
         return new
-
-    def snap_to_text(self, pno, pt):
-        """pt moved inside the box of the nearest character (for arrow points
-        that land just beside a small glyph)."""
-        txt = self.page_text(pno)
-        i = txt.nearest(pt.x(), pt.y())
-        if i is None:
-            return pt
-        x0, y0, x1, y1 = txt.arr[i].tolist()
-        return QPointF(min(max(pt.x(), x0), x1), min(max(pt.y(), y0), y1))
 
     def on_text(self, pno, pt, tol=2.0):
         """Is pt on (or within tol pt of) a character of the page?"""
@@ -2521,82 +2493,13 @@ class Viewer(QScrollArea):
     # ---------------------------------------------------- text selection
     def clear_text_sel(self):
         if self.text_sel:
-            parts = self.text_sel["parts"]
+            pno = self.text_sel[0]
             self.text_sel = None
-            for pg, _ in parts:
-                self.pages[pg].update()
+            self.pages[pno].update()
 
     def selected_text(self):
-        return self.text_sel["text"]
-
-    def page_at_global(self, gpos):
-        """The page under (or nearest to) the global point gpos, and the point in
-        that page's coordinates."""
-        c = self.container.mapFromGlobal(gpos)
-        row = min(self.rows, key=lambda r: max(r[0].y() - c.y(), 0,
-                                               c.y() - (r[0].y() + r[0].height())))
-        w = min(row, key=lambda w: max(w.x() - c.x(), 0, c.x() - (w.x() + w.width())))
-        return w.pno, QPointF((c.x() - w.x()) / self.zoom, (c.y() - w.y()) / self.zoom)
-
-    def sel_ranges(self, d):
-        """Pages of a text-flow selection drag d, each with its first and last character."""
-        p0, i0, p1, j = d["pno"], d["i"], d["p1"], d["j"]
-        if (p1, j) < (p0, i0):
-            p0, i0, p1, j = p1, j, p0, i0
-        out = []
-        for pg in range(p0, p1 + 1):
-            n = len(self.page_text(pg).arr)
-            if n:
-                out.append((pg, i0 if pg == p0 else 0, j if pg == p1 else n - 1))
-        return out
-
-    def sel_drag_to(self, gpos):
-        """Move the end of the selection being dragged to the global point gpos."""
-        d = self.drag
-        if d["kind"] == "rsel":
-            pno = d["pno"]
-            lp = self.pages[pno].mapFromGlobal(gpos)
-            pt = QPointF(lp.x() / self.zoom, lp.y() / self.zoom)
-            d["p1"] = pt
-            r = fitz.Rect(d["p0"].x(), d["p0"].y(), pt.x(), pt.y())
-            r.normalize()
-            d["text"], d["rects"] = self.page_text(pno).rect_select(r)
-            self.pages[pno].update()
-            return
-        pg, pt = self.page_at_global(gpos)
-        txt = self.page_text(pg)
-        if not len(txt.arr):
-            return                         # keep the end on the last page with text
-        j = txt.nearest(pt.x(), pt.y())
-        if (pg, j) == (d["p1"], d["j"]):
-            return
-        old = [p for p, _ in d["parts"]]
-        d["p1"], d["j"] = pg, j
-        d["parts"] = [(p, self.page_text(p).line_rects(a, b)) for p, a, b in self.sel_ranges(d)]
-        for p in set(old) | {p for p, _ in d["parts"]}:
-            self.pages[p].update()
-
-    def edge_speed(self):
-        """Scroll speed (pixels per tick) for the mouse near the top or bottom edge of
-        the window while selecting: faster the closer it gets (or beyond the edge)."""
-        y = self.viewport().mapFromGlobal(QCursor.pos()).y()
-        h, edge, vmax = self.viewport().height(), 40, 30
-        if y < edge:
-            return -vmax * min(1.0, (edge - y) / edge)
-        if y > h - edge:
-            return vmax * min(1.0, (y - (h - edge)) / edge)
-        return 0
-
-    def on_sel_scroll(self):
-        v = self.edge_speed() if self.drag and self.drag["kind"] in ("tsel", "rsel") else 0
-        if not v:
-            self.sel_timer.stop()
-            return
-        sb = self.verticalScrollBar()
-        before = sb.value()
-        sb.setValue(before + round(v))
-        if sb.value() != before:
-            self.sel_drag_to(QPointF(QCursor.pos()))
+        pno, i, j, _, text = self.text_sel
+        return text if text is not None else self.page_text(pno).text(i, j)
 
     def copy_selection(self):
         if self.text_sel:
@@ -2608,23 +2511,86 @@ class Viewer(QScrollArea):
         a_copy = m.addAction("Copy")
         m.addSeparator()
         acts = {m.addAction("%s (%s)" % (label, HIGHLIGHT_COLORS[self.colors[st]][0])): st
-                for st, label, _ in MARK_STYLES}
+                for st, label, _ in MARK_STYLES if st != "clear"}
+        a_clear = m.addAction("Clear marks")
         chosen = m.exec(gpos)
         if chosen == a_copy:
             self.copy_selection()
+        elif chosen == a_clear:
+            pno, _, _, rects, _ = self.text_sel
+            self.clear_text_sel()
+            self.clear_marks(pno, rects)
         elif chosen in acts:
             st = acts[chosen]
-            parts = [(pg, rects) for pg, rects in self.text_sel["parts"] if rects]
+            pno, _, _, rects, _ = self.text_sel
+            xref = write_highlight(self.doc[pno], rects, HIGHLIGHT_COLORS[self.colors[st]][1], st)
             self.clear_text_sel()
-            for n, (pg, rects) in enumerate(parts):
-                xref = write_highlight(self.doc[pg], rects, HIGHLIGHT_COLORS[self.colors[st]][1], st)
-                self.push_undo(pg, remove=[xref], with_prev=n > 0)
+            self.push_undo(pno, remove=[xref])
+
+    def erase_hits(self, d, a, b):
+        """Drawings touched by the eraser segment a-b join d["hit"]."""
+        tol = max(3.0, 6.0 / self.zoom)
+        pa, pb = (a.x(), a.y()), (b.x(), b.y())
+        for xref, strokes in d["cands"]:
+            if xref in d["hit"]:
+                continue
+            for st in strokes:
+                if any(_seg_seg_dist(pa, pb, st[i], st[i + 1]) < tol
+                       for i in range(len(st) - 1)) or (
+                        len(st) == 1 and _seg_dist(st[0], pa, pb) < tol):
+                    d["hit"].append(xref)
+                    break
+
+    def clear_marks(self, pno, rects):
+        """Remove highlights, underlines, strike-outs and wavy lines from the text
+        covered by rects (line pieces). A mark that goes beyond them is cut, so
+        only the covered part disappears. One undo step."""
+        page = self.doc[pno]
+        old, new_parts = [], []
+        for a in page.annots():
+            if a.type[1] not in MARKUP_TYPES:
+                continue
+            v = a.vertices or []
+            quads = [fitz.Quad(*v[i:i + 4]).rect for i in range(0, len(v) - 3, 4)]
+            keep, changed = [], False
+            for q in quads:
+                pieces = [q]
+                for r in rects:
+                    r = fitz.Rect(r)
+                    ov = min(q.y1, r.y1) - max(q.y0, r.y0)
+                    if ov < 0.5 * min(q.height, r.height):
+                        continue                       # not on the same line
+                    nxt = []
+                    for pc in pieces:
+                        if r.x1 <= pc.x0 or r.x0 >= pc.x1:
+                            nxt.append(pc)
+                            continue
+                        changed = True
+                        if r.x0 - pc.x0 > 1.0:
+                            nxt.append(fitz.Rect(pc.x0, pc.y0, r.x0, pc.y1))
+                        if pc.x1 - r.x1 > 1.0:
+                            nxt.append(fitz.Rect(r.x1, pc.y0, pc.x1, pc.y1))
+                    pieces = nxt
+                keep += pieces
+            if changed:
+                sn = snapshot(self.doc, a)
+                if sn:
+                    old.append(sn)
+                    new_parts.append((sn["style"], sn["color"], keep))
+        if not old:
+            self.status("No marks there to clear.")
+            return
+        self.clear_annot_sel()
+        for sn in old:
+            remove_annot(page, sn["xref"])
+        new = [write_highlight(page, keep, color, style, raw=True)
+               for style, color, keep in new_parts if keep]
+        self.push_undo(pno, remove=new, restore=old)
+        self.status("Marks cleared (Ctrl+Z brings them back).")
 
     # ---------------------------------------------------- undo machinery
-    def push_undo(self, pno, remove=(), restore=(), with_prev=False):
-        """with_prev: undone together with the step before (a change over several pages)."""
-        self.undo.append({"pno": pno, "remove": list(remove), "restore": list(restore),
-                          "with_prev": with_prev})
+    def push_undo(self, pno, remove=(), restore=()):
+        self.undo.append({"pno": pno, "remove": list(remove), "restore": list(restore)})
         self.refresh(pno)
         self.changed()
 
@@ -2641,21 +2607,18 @@ class Viewer(QScrollArea):
             self.status("Nothing to undo.")
             return
         self.clear_annot_sel()
-        while True:
-            e = self.undo.pop()
-            page = self.doc[e["pno"]]
-            for x in e["remove"]:
-                remove_annot(page, x)
-            for sn in e["restore"]:
-                nx = recreate(page, sn)
-                if nx:
-                    self.remap(sn["xref"], nx)
-                    sn["xref"] = nx
-            if len(self.undo) < self.saved_len:
-                self.saved_len = -1          # below the saved state: file differs now
-            self.refresh(e["pno"])
-            if not (e.get("with_prev") and self.undo):
-                break
+        e = self.undo.pop()
+        page = self.doc[e["pno"]]
+        for x in e["remove"]:
+            remove_annot(page, x)
+        for sn in e["restore"]:
+            nx = recreate(page, sn)
+            if nx:
+                self.remap(sn["xref"], nx)
+                sn["xref"] = nx
+        if len(self.undo) < self.saved_len:
+            self.saved_len = -1          # below the saved state: file differs now
+        self.refresh(e["pno"])
         self.changed()
 
     def delete_annot(self, pno, xref):
@@ -2683,36 +2646,13 @@ class Viewer(QScrollArea):
         self.status("Deleted (Ctrl+Z to undo).")
 
     # ---------------------------------------------------- comments
-    def tight_min_fs(self):
-        """Smallest font for writing between the lines at the present zoom: the text
-        must stay readable on screen, so the more the page is enlarged, the smaller."""
-        return max(TIGHT_MIN_FS, TIGHT_READABLE_PX / self.zoom)
-
-    def start_comment(self, pno, rect, text="", orig=None, anchor=None, color=None,
-                      old_fs=COMMENT_MAX_FS):
-        page = self.doc[pno]
-        space = normal = FreeSpace(page, rect)
-        hint = None
-        # No room by the usual rules: try between the lines (font below 4 pt, thin
-        # clearance). An edited tight comment may keep its size even at a lower zoom.
-        if not (normal.fit(text) is not None if text else normal.has_room()):
-            t_min = min(self.tight_min_fs(), old_fs)
-            tight = FreeSpace(page, rect, tight_min=t_min) if t_min <= TIGHT_MAX_FS else None
-            if tight is not None and (tight.fit(text) is not None if text else tight.has_room()):
-                space = tight
-            elif (not text and t_min > TIGHT_MIN_FS
-                  and FreeSpace(page, rect, tight_min=TIGHT_MIN_FS).has_room()):
-                hint = "No white space found in that rectangle." + ENLARGE_HINT
-        self.session = CommentSession(pno, rect, space, text, orig,
+    def start_comment(self, pno, rect, text="", orig=None, anchor=None, color=None):
+        self.session = CommentSession(pno, rect, FreeSpace(self.doc[pno], rect), text, orig,
                                       anchor, color or self.comment_rgb())
         self.pages[pno].setFocus()
         self.pages[pno].update()
-        if hint:
-            self.status(hint)
-        elif not space.has_room():
+        if not self.session.layout or not self.session.layout.slots:
             self.status("No white space found in that rectangle.")
-        elif space is not normal:
-            self.status("Between the lines (small text). Type the comment; Esc = finish.")
         else:
             self.status("Type the comment. Enter = new paragraph, Esc = finish.")
 
@@ -2730,7 +2670,7 @@ class Viewer(QScrollArea):
         d = snap["data"]
         anchor = QPointF(*d["anchor"]) if d.get("anchor") else None
         self.start_comment(pno, fitz.Rect(d["rect"]), d["text"], snap, anchor,
-                           tuple(d.get("color", COMMENT_COLOR)), d.get("fs", COMMENT_MAX_FS))
+                           tuple(d.get("color", COMMENT_COLOR)))
 
     def set_text(self, new, cur):
         s = self.session
@@ -2993,20 +2933,6 @@ class Viewer(QScrollArea):
         except Exception as ex:
             QMessageBox.critical(self.win, "Save failed", str(ex))
             return
-        # Work on the saved file from now on. MuPDF 1.28 writes a second incremental
-        # save of the same open document over the first one (whose changes are lost),
-        # and after a full rewrite the open document no longer matches the file.
-        # Object numbers do not change, so selection and undo stay valid.
-        try:
-            doc = fitz.open(self.path)
-            self.doc.close()
-            self.doc = doc
-            if self.presentation is not None:
-                self.presentation.doc = doc
-            self.texts.clear()
-            self.links.clear()
-        except Exception as ex:
-            QMessageBox.critical(self.win, "Save", "Saved, but the file could not be reopened: %s" % ex)
         self.stamp, self.pending = self.file_stamp(), None
         self.saved_len = len(self.undo)
         if self.signatures:
@@ -3211,8 +3137,11 @@ TOOL_HELP = {
                "double-click or Enter to edit.",
     "highlight": "Drag over the text, letter by letter, to mark it.<br>"
                  "Styles (second toolbar row): highlight (H), underline (U), "
-                 "strike out (X), wavy underline (W).<br>Keys 1-6 choose the color.",
-    "draw": "Draw freely. Hold the mouse still for half a second to make the line straight.",
+                 "strike out (X), wavy underline (W); Clear (E) removes the marks "
+                 "from the text you drag over.<br>Keys 1-6 choose the color.",
+    "draw": "Draw freely. Hold the mouse still for half a second to make the line straight.<br>"
+            "<b>Erase</b> (E, second toolbar row): drag across drawings, or click one, to "
+            "remove them; D or Pen goes back to drawing.",
 }
 
 
@@ -3220,7 +3149,8 @@ HIGHLIGHT_COLORS = [("yellow", (1.0, 0.85, 0.1)), ("green", (0.45, 0.9, 0.35)),
                     ("blue", (0.45, 0.75, 1.0)), ("pink", (1.0, 0.55, 0.8)),
                     ("orange", (1.0, 0.6, 0.2)), ("red", (0.85, 0.1, 0.1))]
 MARK_STYLES = [("highlight", "Highlight", "H"), ("underline", "Underline", "U"),
-               ("strikeout", "Strike out", "X"), ("squiggly", "Wavy underline", "W")]
+               ("strikeout", "Strike out", "X"), ("squiggly", "Wavy", "W"),
+               ("clear", "Clear", "E")]
 OPTION_HINTS = {
     "view": "Drag to move · click links · click an annotation to select it (Del deletes)",
     "select": "Drag over text, then Ctrl+C · Rectangle: only the text inside it (table "
@@ -3229,6 +3159,7 @@ OPTION_HINTS = {
                "click a comment to select / move / delete it · right-click: Mark tool",
     "highlight": "Right-click: back to Comment",
     "draw": "Hold still for half a second to straighten the line · right-click: next color",
+    "erase": "Drag across drawings, or click one, to remove it · right-click: back to Pen",
 }
 
 
@@ -3243,8 +3174,8 @@ def _style_icon(style):
     p.setFont(f)
     if style == "highlight":
         p.fillRect(QRectF(1, 2, 20, 12), QColor(255, 215, 30))
-    p.setPen(QColor(30, 30, 30))
-    p.drawText(QRectF(0, 0, 22, 15), Qt.AlignCenter, "ab")
+    p.setPen(QColor(150, 150, 150) if style == "clear" else QColor(30, 30, 30))
+    p.drawText(QRectF(0, 0, 16 if style == "clear" else 22, 15), Qt.AlignCenter, "ab")
     pen = QPen(QColor(200, 20, 20), 1.4)
     p.setPen(pen)
     if style == "underline":
@@ -3254,8 +3185,32 @@ def _style_icon(style):
     elif style == "squiggly":
         p.drawPolyline(QPolygonF([QPointF(3 + 2 * k, 14 + (1.3 if k % 2 else -1.3))
                                   for k in range(9)]))
+    elif style == "clear":                       # an eraser-like diagonal stroke
+        p.setPen(QPen(QColor(200, 20, 20), 1.5))
+        p.drawLine(QPointF(16.5, 6), QPointF(21, 10.5))
+        p.drawLine(QPointF(21, 6), QPointF(16.5, 10.5))
     p.end()
     return QIcon(pm)
+
+
+_ERASER = None
+
+
+def _eraser_cursor():
+    """A small ring: the eraser."""
+    global _ERASER
+    if _ERASER is None:
+        pm = QPixmap(20, 20)
+        pm.fill(Qt.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(QPen(QColor(255, 255, 255), 3))
+        p.drawEllipse(QRectF(4, 4, 12, 12))
+        p.setPen(QPen(QColor(40, 40, 40), 1.3))
+        p.drawEllipse(QRectF(4, 4, 12, 12))
+        p.end()
+        _ERASER = QCursor(pm, 10, 10)
+    return _ERASER
 
 
 def _swatch(rgb):
@@ -3274,7 +3229,6 @@ def _swatch(rgb):
 class MainWindow(QMainWindow):
     def __init__(self, path=None):
         super().__init__()
-        self.dark = QSettings("Margo", "Margo").value("dark", False, type=bool)
         # one Viewer per open document, stacked; self.viewer is the visible one
         self.stack = QStackedWidget()
         central = QWidget()
@@ -3348,10 +3302,6 @@ class MainWindow(QMainWindow):
                                  menu=vm, checkable=True)
         action("&Presentation", ["F5"], lambda: V().present(), menu=vm,
                tip="Full screen, one page at a time; Esc leaves")
-        self.act_dark = action("&Dark mode", [], lambda: self.set_dark(self.act_dark.isChecked()),
-                               menu=vm, checkable=True,
-                               tip="Pages with light and dark swapped (the PDF does not change)")
-        self.act_dark.setChecked(self.dark)
         self.act_comments = action("&Comments panel", ["F9"], lambda: self.toggle_comments(),
                                    menu=vm, checkable=True)
         vm.addSeparator()
@@ -3391,7 +3341,7 @@ class MainWindow(QMainWindow):
                 a.setToolTip("<b>%s (%s)</b><br>%s" % (label, key, TOOL_HELP[tool]))
             else:
                 a.setToolTip("<b>%s</b><br>%s" % (label, TOOL_HELP[tool]))
-            a.triggered.connect(lambda on=False, t=tool: V().set_tool(t if on else "view"))
+            a.triggered.connect(lambda on=False, t=tool: self.tool_triggered(t, on))
             group.addAction(a)
             tb.addAction(a)
             self.tool_actions[tool] = a
@@ -3458,6 +3408,18 @@ class MainWindow(QMainWindow):
             ob.addAction(a)
             self.style_actions[st] = a
         self.style_sep = ob.addSeparator()
+        self.drawmode_actions = {}
+        dgroup = QActionGroup(self)
+        for mode, label, tip in (("pen", "Pen", "Draw (D)"),
+                                 ("erase", "Erase", "Erase drawings: drag across them or "
+                                                    "click one (E)")):
+            a = QAction(label, self, checkable=True)
+            a.setToolTip(tip)
+            a.triggered.connect(lambda _=False, m=mode: V().set_draw_mode(m))
+            dgroup.addAction(a)
+            ob.addAction(a)
+            self.drawmode_actions[mode] = a
+        self.drawmode_sep = ob.addSeparator()
         self.color_actions = []
         cgroup = QActionGroup(self)
         for i, (name, rgb) in enumerate(HIGHLIGHT_COLORS):
@@ -3760,6 +3722,14 @@ class MainWindow(QMainWindow):
             self.viewer.status("Comment updated.")
             self.refresh_comments(keep=new)
 
+    def tool_triggered(self, tool, on):
+        v = self.viewer
+        if not on and tool == "draw" and v.draw_mode == "erase":   # D with the eraser: pen
+            self.tool_actions["draw"].setChecked(True)
+            v.set_draw_mode("pen")
+            return
+        v.set_tool(tool if on else "view")
+
     def set_sel_mode(self, mode):
         self.viewer.sel_rect_mode = (mode == "rect")
         self.sync_options()
@@ -3781,15 +3751,22 @@ class MainWindow(QMainWindow):
             a.setVisible(t == "highlight")
             a.setChecked(st == v.mark_style)
         self.style_sep.setVisible(t == "highlight")
+        for m, a in self.drawmode_actions.items():
+            a.setVisible(t == "draw")
+            a.setChecked(m == v.draw_mode)
+        self.drawmode_sep.setVisible(t == "draw")
         ctx = v.color_context()
+        colors = ((t == "draw" and v.draw_mode == "pen")
+                  or (t == "highlight" and v.mark_style != "clear"))
         for i, a in enumerate(self.color_actions):
-            a.setVisible(t in ("highlight", "draw"))
+            a.setVisible(colors)
             a.setChecked(i == v.colors[ctx])
-        self.color_sep.setVisible(t in ("highlight", "draw"))
+        self.color_sep.setVisible(colors)
         for i, a in enumerate(self.comment_color_actions):
             a.setVisible(t == "comment")
             a.setChecked(i == v.colors.get("comment", 0))
-        self.option_hint.setText(OPTION_HINTS.get(t, ""))
+        self.option_hint.setText(OPTION_HINTS["erase"] if t == "draw" and v.draw_mode == "erase"
+                                 else OPTION_HINTS.get(t, ""))
 
     def update_zoom(self):
         if not hasattr(self, "zoom_btn"):
@@ -3818,12 +3795,6 @@ class MainWindow(QMainWindow):
     @property
     def viewer(self):
         return self._viewer
-
-    def set_dark(self, dark):
-        self.dark = dark
-        QSettings("Margo", "Margo").setValue("dark", dark)
-        for v in self.viewers:
-            v.set_dark(dark)
 
     def new_viewer(self):
         v = Viewer(self)
@@ -4210,7 +4181,7 @@ class MainWindow(QMainWindow):
         v = v or self.viewer
         if v.session and v.session.text:
             v.commit_comment()
-        if not v.doc or not v.dirty or v.same_as_file():
+        if not v.doc or not v.dirty:
             return True
         if v is not self.viewer:
             self.switch_to(v)
