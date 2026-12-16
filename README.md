@@ -13,6 +13,12 @@ Acrobat and other PDF readers.
 
 ![Margo screenshot](assets/screenshot.png)
 
+> **Margo for Android tablets** is available too:
+> [roberto-zamparelli/margo-android](https://github.com/roberto-zamparelli/margo-android)
+> ([download the latest version](https://github.com/roberto-zamparelli/margo-android/releases/latest)).
+> It is designed for pen input and uses the same annotation format, so a PDF annotated
+> on the tablet stays fully editable in desktop Margo, and vice versa.
+
 ## Features
 
 - **Shaped comments** that use only the white space inside the rectangle you draw and
@@ -68,6 +74,9 @@ download the zip for your system, unzip it and start Margo.
 These packages are built automatically by GitHub from the code in this repository
 (see `.github/workflows/build.yml`). To build one yourself, run `python3 build.py`
 (on Windows: `py build.py`); the result appears in the `dist` folder.
+
+For Android tablets: [download Margo for Android](https://github.com/roberto-zamparelli/margo-android/releases/latest)
+(see [its page](https://github.com/roberto-zamparelli/margo-android) for installation).
 
 ## Installation from source (Linux)
 
