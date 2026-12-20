@@ -24,6 +24,9 @@ Acrobat and other PDF readers.
 - **Shaped comments** that use only the white space inside the rectangle you draw and
   avoid text, figures and colored areas; the font shrinks automatically, down to a
   minimum size.
+- **Between the lines**: zoom in and draw a thin rectangle between two lines of text to
+  write a small correction there (the font goes below the usual minimum, as small as
+  stays readable at that zoom).
 - **Anchored comments**: click a word first, then draw the comment. The comment gets a
   light box and an arrow that runs horizontally and vertically between the lines.
 - Full **editing** of comments: cursor, selection, cut/copy/paste; click a comment to
@@ -38,7 +41,8 @@ Acrobat and other PDF readers.
   from the list or jump to it.
 - **Text search** (Ctrl+F) with match case and whole words; finds phrases and
   hyphenated words across line breaks.
-- **Text selection and copy**, with line breaks and hyphenation undone; **rectangular
+- **Text selection and copy**, with line breaks and hyphenation undone, also across
+  pages (the document scrolls when the mouse nears the top or bottom edge); **rectangular
   selection** for table columns (rows become lines, cells are separated by tabs).
 - **Links**: citations, cross-references and URLs; **back/forward** history.
 - **Automatic reload** when the PDF changes on disk — handy while writing LaTeX.
@@ -51,7 +55,8 @@ Acrobat and other PDF readers.
   certificate, and what changed after signing. Whether the signer's certificate comes
   from a trusted authority is not checked. Margo warns before anything that would
   affect the signatures; annotations are saved after the signature, which stays valid.
-- **Facing pages**, **presentation mode** (F5), zoom with percentage, page counter.
+- **Facing pages**, **presentation mode** (F5), **dark mode** (View menu: light and dark
+  swapped, colours kept; the PDF does not change), zoom with percentage, page counter.
 - Unlimited **undo** (Ctrl+Z).
 
 ## Download (Windows, macOS, Linux)
