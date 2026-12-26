@@ -148,7 +148,9 @@ This should also work on Windows and macOS, where it has not been tested yet.
 | Alt+← / Alt+→ | Back / forward |
 | Page Down / Page Up, Space | Next / previous screen, stopping at the top of each page |
 | Ctrl+G | Go to page |
-| Ctrl+wheel, Ctrl++ / Ctrl+-, Ctrl+0 | Zoom, fit width |
+| Ctrl+wheel, Ctrl++ / Ctrl+- | Zoom |
+| Fit button | Cycles: fit width → width without white margins (comments and drawings kept in view) → whole page |
+| Ctrl+0 / Ctrl+9 / Ctrl+8 | Fit width / width without white margins / whole page |
 | F | Facing pages |
 | F5 | Presentation mode (Esc leaves) |
 | Ctrl+O, Ctrl+W | Open (each document in its own view), close |

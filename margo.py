@@ -35,7 +35,8 @@ NAVIGATION
   Alt+Left / Alt+Right (or mouse side buttons)  back / forward after links,
   Ctrl+G (go to page) or long scroll-bar jumps.  Ctrl+click follows a link
   from any tool.  F facing pages.  F5 presentation (Esc leaves).
-  Ctrl+wheel, Ctrl++ / Ctrl+- zoom (the % button has presets), Ctrl+0 fit.
+  Ctrl+wheel, Ctrl++ / Ctrl+- zoom (the % button has presets). Fit button: width,
+  width without white margins, whole page (Ctrl+0, Ctrl+9, Ctrl+8).
 
 SEARCH AND COMMENTS
   Ctrl+F find text (Enter / F3 next, Shift+Enter / Shift+F3 previous,
@@ -60,7 +61,7 @@ FILES AND DOCUMENTS (File, View, Window and Help menus)
 import sys
 import os
 
-VERSION = "0.22"
+VERSION = "0.23"
 REPO_URL = "https://github.com/roberto-zamparelli/margo"
 import json
 import math
@@ -1622,6 +1623,8 @@ class Viewer(QScrollArea):
         if not self.doc:
             return
         z = max(0.25, min(8.0, z))
+        if not getattr(self, "_fitting", False):
+            self.fit_mode = None                 # zoomed by hand: the Fit cycle restarts
         vp = self.viewport()
         ax = anchor.x() if anchor is not None else vp.width() / 2
         ay = anchor.y() if anchor is not None else vp.height() / 2
@@ -1668,6 +1671,94 @@ class Viewer(QScrollArea):
         else:
             new = (math.ceil(pc / step - 1e-6) - 1) * step
         self.set_percent(max(10, new))
+
+    FIT_NEXT = {"width": "content", "content": "page", "page": "width"}
+    FIT_NAMES = {"width": "Fit width", "content": "Fit width without white margins",
+                 "page": "Fit page"}
+
+    def fit_cycle(self):
+        """The Fit button: width -> width without white margins -> whole page -> ..."""
+        mode = self.FIT_NEXT.get(getattr(self, "fit_mode", None), "width")
+        self.fit(mode)
+        self.status("%s · Fit again: %s" % (self.FIT_NAMES[mode],
+                                            self.FIT_NAMES[self.FIT_NEXT[mode]].lower()))
+
+    def fit(self, mode):
+        if not self.doc:
+            return
+        self._fitting = True
+        try:
+            {"width": self.fit_width, "content": self.fit_content,
+             "page": self.fit_page}[mode]()
+        finally:
+            self._fitting = False
+        self.fit_mode = mode
+        self.win.update_zoom()
+
+    def avail_width(self):
+        avail = self.viewport().width() - 2 * self.MARGIN - 4
+        if not self.verticalScrollBar().isVisible():
+            avail -= self.verticalScrollBar().sizeHint().width()
+        return avail
+
+    def fit_page(self):
+        """The whole current page (or row of facing pages) in the window."""
+        pno = self.current_page()
+        r = self.doc[pno].rect
+        row = next((rw for rw in self.rows if any(w.pno == pno for w in rw)), None)
+        wpt = sum(self.doc[w.pno].rect.width for w in row) if self.facing and row else r.width
+        h = self.viewport().height() - 2 * self.MARGIN
+        z = min((self.avail_width() - (12 if wpt > r.width else 0)) / wpt, h / r.height)
+        self.set_zoom(z)
+        self.go_to(pno)
+        self.horizontalScrollBar().setValue(0)
+
+    def content_x(self, pno):
+        """Left and right edge (pt) of what is printed or annotated on a page."""
+        page = self.doc[pno]
+        s = 0.5
+        mask, ox, _ = occupancy(page, s, threshold=235)
+        cols = np.nonzero(mask[3:-3].any(axis=0))[0] if mask.shape[0] > 6 else []
+        if len(cols) == 0:
+            return None
+        return ((cols[0] + ox) / s - 4, (cols[-1] + 1 + ox) / s + 4)
+
+    def fit_content(self):
+        """Fit width without the white side margins, comments and drawings
+        included. The current page and its neighbours of the same size are
+        measured together, so that odd and even pages give the same zoom."""
+        pno = self.current_page()
+        size = self.doc[pno].rect
+        row = next((r for r in self.rows if any(w.pno == pno for w in r)), None)
+        if self.facing and row and len(row) == 2:
+            left, right = row[0].pno, row[1].pno
+            lx = self.content_x(left)
+            rx = self.content_x(right) if right is not None else None
+            if not lx or not rx:
+                return self.fit_width()
+            span = (size.width - lx[0]) + rx[1]
+            z = (self.avail_width() - 12) / span
+            x0, ref = lx[0], left
+        else:
+            xs = [self.content_x(i) for i in (pno - 1, pno, pno + 1)
+                  if 0 <= i < self.doc.page_count
+                  and abs(self.doc[i].rect.width - size.width) < 1]
+            xs = [x for x in xs if x]
+            if not xs:
+                return self.fit_width()
+            x0 = max(0.0, min(x[0] for x in xs))
+            x1 = min(size.width, max(x[1] for x in xs))
+            z = self.avail_width() / max(20.0, x1 - x0)
+            ref = pno
+        self.set_zoom(z)
+
+        def align():
+            w = self.pages[ref]
+            pos = w.mapTo(self.container, QPoint(0, 0))
+            self.horizontalScrollBar().setValue(int(pos.x() + x0 * self.zoom - 2))
+        align()
+        QTimer.singleShot(0, align)          # after set_zoom's own late placement
+        QTimer.singleShot(30, align)
 
     def fit_width(self):
         if not self.doc:
@@ -3551,7 +3642,9 @@ class MainWindow(QMainWindow):
         # zoom: toolbar buttons and keys only
         action("Zoom in", ["Ctrl++", "Ctrl+="], lambda: V().zoom_step(1))
         action("Zoom out", ["Ctrl+-"], lambda: V().zoom_step(-1))
-        action("Fit width", ["Ctrl+0"], lambda: V().fit_width())
+        action("Fit width", ["Ctrl+0"], lambda: V().fit("width"))
+        action("Fit width without white margins", ["Ctrl+9"], lambda: V().fit("content"))
+        action("Fit page", ["Ctrl+8"], lambda: V().fit("page"))
 
         self.win_menu = mb.addMenu("&Window")
         self.win_menu.menuAction().setVisible(False)
@@ -3561,6 +3654,8 @@ class MainWindow(QMainWindow):
 
         hm = mb.addMenu("&Help")
         action("&Quick reference", ["F1"], self.show_help, menu=hm)
+        action("&Error log…", [], self.show_log, menu=hm,
+               tip="Errors and freezes Margo has recorded (useful when reporting a problem)")
         about = action("&About Margo", [], self.show_about, menu=hm)
         about.setMenuRole(QAction.MenuRole.NoRole)
 
@@ -3600,15 +3695,18 @@ class MainWindow(QMainWindow):
         for pc in (50, 75, 100, 125, 150, 200, 300, 400):
             zm.addAction("%d%%" % pc, lambda pc=pc: V().set_percent(pc))
         zm.addSeparator()
-        zm.addAction("Fit width", lambda: V().fit_width())
+        zm.addAction("Fit width", lambda: V().fit("width"))
+        zm.addAction("Fit width without white margins", lambda: V().fit("content"))
+        zm.addAction("Fit page", lambda: V().fit("page"))
         self.zoom_btn.setMenu(zm)
         tb.addWidget(self.zoom_btn)
         self.act_zin = QAction("+", self)
         self.act_zin.triggered.connect(lambda: V().zoom_step(1))
         tb.addAction(self.act_zin)
         a = QAction("Fit", self)
-        a.setToolTip("Fit width (Ctrl+0)")
-        a.triggered.connect(lambda: V().fit_width())
+        a.setToolTip("<b>Fit</b>, three steps: width (Ctrl+0) → width without the white "
+                     "margins → whole page")
+        a.triggered.connect(lambda: V().fit_cycle())
         tb.addAction(a)
         self.counter = QToolButton()
         self.counter.setAutoRaise(True)
@@ -3757,6 +3855,26 @@ class MainWindow(QMainWindow):
                _pkg_version("pymupdf", fitz), _pkg_version("numpy", np),
                _pkg_version("pyhanko"), repo))
         box.exec()
+
+    def show_log(self, *_):
+        p = log_path()
+        if not os.path.exists(p) or os.path.getsize(p) == 0:
+            QMessageBox.information(self, "Error log", "No errors recorded.\n\n(%s)" % p)
+            return
+        with open(p, encoding="utf-8", errors="replace") as f:
+            text = f.read()[-20000:]
+        box = QMessageBox(self)
+        box.setWindowTitle("Margo — error log")
+        box.setText("Recorded errors and freezes. The file is:<br><tt>%s</tt>" % p)
+        box.setDetailedText(text)
+        b_copy = box.addButton("Copy to clipboard", QMessageBox.ActionRole)
+        b_open = box.addButton("Open folder", QMessageBox.ActionRole)
+        box.addButton(QMessageBox.Close)
+        box.exec()
+        if box.clickedButton() is b_copy:
+            QGuiApplication.clipboard().setText(text)
+        elif box.clickedButton() is b_open:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(os.path.dirname(p)))
 
     def show_help(self, *_):
         box = QMessageBox(self)
@@ -4546,6 +4664,83 @@ def parse_args(argv):
     return p, args, unknown
 
 
+# ======================================================== diagnostics
+def log_path():
+    """Where Margo writes errors and freezes: %APPDATA%\\Margo\\margo-log.txt on
+    Windows, ~/Library/Logs/Margo/margo-log.txt on macOS, ~/.cache/margo/margo-log.txt
+    elsewhere."""
+    home = os.path.expanduser("~")
+    if sys.platform == "win32":
+        d = os.path.join(os.environ.get("APPDATA") or home, "Margo")
+    elif sys.platform == "darwin":
+        d = os.path.join(home, "Library", "Logs", "Margo")
+    else:
+        d = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.join(home, ".cache"),
+                         "margo")
+    os.makedirs(d, exist_ok=True)
+    return os.path.join(d, "margo-log.txt")
+
+
+def _log(text):
+    import datetime
+    try:
+        p = log_path()
+        if os.path.exists(p) and os.path.getsize(p) > 500_000:      # keep it small
+            os.replace(p, p + ".old")
+        with open(p, "a", encoding="utf-8") as f:
+            f.write("\n=== %s · Margo %s · %s · Python %s\n%s\n" % (
+                datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"), VERSION,
+                sys.platform, sys.version.split()[0], text.rstrip()))
+    except Exception:
+        pass
+
+
+def setup_diagnostics(app):
+    """Errors no longer vanish where there is no console (Windows, macOS apps): they
+    go to the log file, and the status bar says so. A watchdog thread writes where
+    the program was stuck if the window stops responding for 15 seconds."""
+    import traceback
+    import threading
+    import faulthandler
+    import time
+
+    def hook(etype, value, tb):
+        _log("".join(traceback.format_exception(etype, value, tb)))
+        try:
+            app.win.statusBar().showMessage(
+                "Internal error (%s) — details in Help > Error log." % etype.__name__, 15000)
+        except Exception:
+            pass
+        if sys.__stderr__ is not None:
+            sys.__excepthook__(etype, value, tb)
+    sys.excepthook = hook
+
+    beat = [time.monotonic()]
+    timer = QTimer(app)
+    timer.timeout.connect(lambda: beat.__setitem__(0, time.monotonic()))
+    timer.start(1000)
+    app._beat_timer = timer
+
+    def watchdog():
+        reported = False
+        while True:
+            time.sleep(3)
+            stuck = time.monotonic() - beat[0]
+            if stuck > 15 and not reported:
+                reported = True
+                try:
+                    with open(log_path(), "a", encoding="utf-8") as f:
+                        f.write("\n=== Margo %s: the window has not responded for %d s; "
+                                "where each thread was:\n" % (VERSION, stuck))
+                        f.flush()
+                        faulthandler.dump_traceback(file=f, all_threads=True)
+                except Exception:
+                    pass
+            elif stuck < 5:
+                reported = False
+    threading.Thread(target=watchdog, daemon=True, name="margo-watchdog").start()
+
+
 def _tell(text, error=False):
     """Print, or show a window when there is no console (Windows/macOS app)."""
     stream = sys.stderr if error else sys.stdout
@@ -4597,6 +4792,7 @@ def main():
     win = MainWindow(path)
     win.startup = opts
     app.win = win
+    setup_diagnostics(app)
     win.show()
 
     def ask_for_file():
